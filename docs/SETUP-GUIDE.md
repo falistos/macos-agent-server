@@ -1,194 +1,188 @@
-# End-to-End Headless Mac Server Setup Guide (A to Z)
+# Headless Mac Setup Guide
 
-This guide covers **everything** needed to turn a fresh Apple Silicon Mac (Mac mini / Mac Studio) into a 24/7, self-recovering headless server for AI coding agents — including the **manual macOS settings that Apple prevents scripts from automating**, their **security trade-offs**, and a **post-reboot verification drill**.
+This guide covers one-time unattended-boot preparation (`bootstrap` + the remaining human-only Apple/OAuth steps), SSH and firewall lockdown, and the reboot drill. For the module commands, see the [README Quickstart](../README.md#quickstart).
 
-Run `./macos-agent-server inspect --readiness` at any point to see which prerequisites are green and which still need attention.
-
----
-
-## Threat Model First (Read Before Changing Boot Security)
-
-Several headless prerequisites deliberately trade **physical console security** for **zero-touch reboot recovery**:
-
-- **Dedicated home / physically secured Mac mini:** turning off FileVault, enabling Automatic Login, and disabling Screen Lock lets the Mac recover automatically after a power cut — including user-domain `launchd` agents (`tidy`, `reaper`, `tmux`, `bloat`), OrbStack, and Computer Use apps. Compensate with **key-only SSH**, **Tailscale-only admin access (`pf`)**, and physical security.
-- **Shared office, colocation, or laptop:** **keep FileVault ON** and **do not enable Automatic Login**. On **macOS 26+ Apple Silicon**, you can unlock FileVault remotely over pre-boot SSH after a reboot, then log in once via Screen Sharing if you need GUI/user LaunchAgents.
+`./macos-agent-server inspect --readiness` shows which settings below still need attention. The names in parentheses match its output.
 
 ---
 
-## Phase 0 — Unattended Boot & Remote Access (Manual macOS Settings)
+## Threat Model First
 
-Apple protects disk encryption, `/etc/kcpassword` (Auto-Login), and Sharing toggles behind System Settings / Full Disk Access. Configure these once on the Mac (directly with a monitor/keyboard or over Screen Sharing):
+Several settings trade **physical security** for **recovery without a human**. Decide which case applies before changing any of them:
 
-### 1. Wired Ethernet (Recommended)
-- Plug in Ethernet and move it above Wi-Fi in **System Settings → Network → `...` → Set Service Order**.
-- **Why:** Wi-Fi drops, power-save pauses, and pre-boot reconnect failures are the #1 cause of flaky headless Macs.
-
-### 2. FileVault (Disk Encryption vs Zero-Touch Reboot)
-- **System Settings → Privacy & Security → FileVault**.
-- **Trade-off:**
-  - **FileVault OFF:** power-loss reboots go straight through to macOS with zero human action, **but the internal SSD is unencrypted at rest** (anyone with physical access to the Mac can read disk contents).
-  - **FileVault ON:** internal disk stays encrypted at rest, **but reboots pause at the pre-boot unlock screen** until unlocked locally or via macOS 26+ Apple Silicon pre-boot SSH unlock (which uses password auth at the pre-boot stage, independent of runtime `sshd`).
-
-### 3. Automatic Login (`autoLoginUser`)
-- **System Settings → Users & Groups → Automatically log in as `<your user>`** (requires FileVault OFF).
-- **Why:** macOS only starts `gui/<uid>` LaunchAgents (`tidy`, `reaper`, `bloat`, `tmux`), Login Items (OrbStack, desktop agent hosts), and GUI/Computer Use sessions once a user logs in. Without Auto-Login, a reboot leaves all user LaunchAgents stopped until someone logs in.
-- **Security implication:** Anyone who plugs a display and keyboard into the Mac gets an unlocked desktop session. Only enable on a physically secured host.
-
-### 4. Screen Lock Off (If Running Headless GUI / Computer Use)
-- **System Settings → Lock Screen → Require password after screen saver begins or display is turned off → Never**.
-- Note: the baseline `power` + `ui` modules already set `displaysleep 0` and `screensaver idleTime 0` (`-currentHost`), so the console will not auto-lock on idle; setting Lock Screen to **Never** ensures a display wake or manual screensaver trigger does not lock out GUI automation.
-- **Security implication:** Same physical-console warning as Automatic Login.
-
-### 5. Remote Login (SSH) + SSH Keys
-- **System Settings → General → Sharing → Remote Login → ON**.
-- From your workstation, copy your Ed25519 key and verify key login before ever disabling passwords:
-  ```bash
-  ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<mac-ip>
-  ssh <user>@<mac-ip> 'chmod go-w ~ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys'
-  ssh -o PasswordAuthentication=no <user>@<mac-ip> hostname
-  ```
-- **Security implication:** Enabling Remote Login opens port 22 on LAN until you apply the opt-in `ssh` (key-only) and `pf` (LAN block) modules in Phase 4.
-
-### 6. Apple Screen Sharing (GUI Fallback) — Without ARD or Legacy VNC
-- **System Settings → General → Sharing → Screen Sharing → ON**.
-- Click the `(i)` button next to Screen Sharing and confirm **"VNC viewers may control screen with password" is OFF** (legacy VNC truncates passwords to an 8-character DES hash).
-- Confirm **Remote Management (ARD)** is **OFF** (ARD silently overrides Screen Sharing ACLs and breaks logins if privileges drift).
-- **Security implication:** Screen Sharing listens on port 5900 (SRP account auth). Block LAN port 5900 with the opt-in `pf` module once Tailscale is running.
-
-### 7. Tailscale as a Boot-Time System Daemon + Key Expiry OFF
-- **Prefer a boot-time root daemon** over the sandboxed Mac App Store GUI app:
-  ```bash
-  brew install tailscale
-  sudo brew services start tailscale
-  tailscale up --ssh=false   # or your preferred flags
-  ```
-  *(Alternatively, use Tailscale's official Standalone macOS System Extension with Unattended Mode enabled.)*
-- **Why:** The sandboxed GUI app only connects *after* a user logs into the console. A root `tailscaled` LaunchDaemon brings the tailnet up **at boot before login**, so you can still SSH in even if Auto-Login breaks after a macOS update.
-- **Disable Key Expiry:** in the Tailscale Admin Console → **Machines → this Mac → Disable key expiry**. Otherwise the server silently disconnects after ~180 days.
-- **Security implication:** Disabling key expiry shifts trust to your Tailscale ACLs and manual device revocation. Never run `launchctl kickstart` on `tailscaled` remotely without a tested rescue path (`pf.rescue_lan_ip` or physical access).
-- **Migration gotcha:** If you previously installed `Tailscale.app` and later switched to Homebrew `tailscaled`, disable the leftover macOS VPN service (`sudo networksetup -setnetworkserviceenabled "Tailscale" off`) and pin `/var/run/tailscaled.socket` if an old `macsys` system extension is still registered.
-
-### 8. Command Line Tools, Homebrew, and `~/.zshenv`
-- Install Xcode Command Line Tools (`xcode-select --install`) and Homebrew (`/opt/homebrew`).
-- Add Homebrew to **`~/.zshenv`** (not only `~/.zshrc` / `~/.zprofile`), because non-interactive SSH commands (`ssh macmini 'tmux ls'`) and LaunchAgents read `~/.zshenv` and skip interactive shell configs:
-  ```bash
-  grep -q '/opt/homebrew/bin' ~/.zshenv 2>/dev/null || \
-    echo 'export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"' >> ~/.zshenv
-  ```
-- **Optional — passwordless `sudo`:** only if you want unattended admin automation or agent-driven `apply`/`check`. If you enable it, scope it tightly in `/etc/sudoers.d/` and understand that any process running as your user gains root access.
-
-### 9. First-Launch Approvals (Gatekeeper, Login Items, External SSDs & Display)
-- **GUI Login Items (OrbStack, Docker, desktop agent apps):** launch each app **once** via Screen Sharing so macOS approves its first-launch Gatekeeper check.
-  - **Homebrew 7 quarantine trap:** Homebrew 7 marks every downloaded cask with `com.apple.quarantine` (even CLI casks like `codex`), which can hang headless invocations silently on `syspolicyd`. If an app in `/Applications` stays quarantined (`inspect` warns on `/Applications/OrbStack.app`), swap in a clean copy:
-    ```bash
-    ditto /Applications/OrbStack.app /Applications/OrbStack-clean.app
-    xattr -dr com.apple.quarantine /Applications/OrbStack-clean.app
-    rm -rf /Applications/OrbStack.app && mv /Applications/OrbStack-clean.app /Applications/OrbStack.app
-    ```
-  - For CLI casks under `/opt/homebrew/Caskroom/`, you can clear quarantine manually or opt into `tidy.unquarantine_casks: "auto"` (review security trade-off: removes Gatekeeper quarantine only on Homebrew-managed CLI casks).
-- **External USB/Thunderbolt SSDs:** if an agent or SSH session accesses `/Volumes/<Disk>`, macOS may block I/O indefinitely (`__WAITING_ON_APPROVAL_FROM_SANDBOXD__`) until someone clicks **Allow** on the console or deploys an MDM PPPC profile.
-- **Headless Display:** modern Apple Silicon Macs usually expose a virtual display when Screen Sharing connects; if `inspect` reports `Displays=0` and GUI/Computer Use stalls after a cold boot, use BetterDisplay or an inexpensive HDMI dummy plug.
+- **Physically secured Mac (home, lab):** FileVault off, Automatic Login on, and Screen Lock off let everything restart after a power cut. Compensate with key-only SSH and admin ports closed on the LAN.
+- **Exposed Mac (laptop, shared office, colocation):** keep FileVault on and Automatic Login off. After a reboot, unlock the disk over SSH (macOS 26+), then log in once through Screen Sharing to start user LaunchAgents.
 
 ---
 
-## Phase 1 — Inspect & Generate Tailored Config
+## Automated One-Time Prep (`bootstrap`)
+
+Six unattended-boot settings are automated via explicit opt-in flags on `./macos-agent-server bootstrap` (supports `--dry-run`, works over `ssh -t` without a monitor, never reads or stores passwords). Run only the flags you accept after reviewing each trade-off below.
+
+### Ethernet (`primary_network`)
+
+Plug in Ethernet, then move it above Wi-Fi:
 
 ```bash
-git clone https://github.com/falistos/macos-agent-server.git
-cd macos-agent-server
-
-# Read-only discovery + full readiness checklist (no sudo)
-./macos-agent-server inspect --readiness
-
-# Generate config.json scaled to your disk size, checkouts, worktrees, and LAN interfaces
-./macos-agent-server init-config --output config.json
+./macos-agent-server bootstrap --ethernet-first
 ```
 
-Review `config.json` before applying anything.
+Wi-Fi can drop or fail to reconnect with nobody there to fix it.
 
----
+### FileVault (`filevault`)
 
-## Phase 2 — Apply Non-Destructive System Baseline
+- **Off (interactive TTY — Apple prompts directly):** `./macos-agent-server bootstrap --disable-filevault` (runs `sudo fdesetup disable`). The Mac boots straight through after a power cut. Anyone who takes the Mac can read its disk.
+- **On:** the disk stays encrypted, and every reboot waits for a password. On macOS 26+ Apple Silicon with Remote Login on, you can enter it over SSH: connect with the account password, get disconnected while the disk mounts, then reconnect. Tailscale is not running yet at that point, so connect from the LAN. See `man apple_ssh_and_filevault`.
 
-Applies only the 5 safe default modules (`power`, `sysctl`, `spotlight`, `ui`, `git`):
+### Automatic Login (`auto_login`, `gui_session`)
+
+Requires FileVault off. Interactive TTY (runs `sudo sysadminctl -autologin set -userName <user> -password - interactive`):
 
 ```bash
-./macos-agent-server apply --dry-run --config config.json
-./macos-agent-server apply --config config.json
-./macos-agent-server check --config config.json
+./macos-agent-server bootstrap --auto-login
 ```
 
-*(Laptop users: add `--skip power`. Users who rely on Spotlight GUI search: add `--skip spotlight`.)*
+- **Why:** user LaunchAgents (`bloat`, `tidy`, `reaper`, `tmux`), login items such as OrbStack, and GUI automation start only once a user has logged in.
+- **Trade-off:** anyone with a display and keyboard gets an unlocked desktop.
 
----
+### Screen Lock (`screen_lock`)
 
-## Phase 3 — Opt-In Maintenance & Session Resilience
-
-Always preview `tidy` and `reaper` before enabling them:
+Interactive TTY (runs `sysadminctl -screenLock off -password -`):
 
 ```bash
-./macos-agent-server preview --config config.json
-./macos-agent-server preview --only tidy --level pressure --config config.json
+./macos-agent-server bootstrap --disable-screen-lock
 ```
 
-Then enable only what fits this machine:
-- `--include-maintenance` adds `bloat` (disables Photos/Siri/Screen Time/Apple Intelligence agents — **dedicated servers only**), `fseventsd` (1 GiB physical-footprint watchdog), `tidy` (3-tier disk janitor), and `reaper` (idle AI CLI reaper).
-- `--include-tmux` (requires `brew install tmux`) adds a LaunchAgent-owned `tmux` server so exiting an AI agent session never kills shared panes.
+- **Why:** a locked screen blocks GUI automation and Computer Use. If you use neither, leave it on.
+- **Trade-off:** same as Automatic Login.
+
+### Screen Sharing (`screen_sharing`, `remote_management`)
+
+Enables Apple Screen Sharing, deactivates ARD (`kickstart`), and disables legacy 8-char DES VNC:
 
 ```bash
-./macos-agent-server apply --include-maintenance --include-tmux --config config.json
-./macos-agent-server check --include-maintenance --include-tmux --config config.json
+./macos-agent-server bootstrap --screen-sharing
+```
+
+- **Why:** Screen Sharing is the way in when a macOS prompt needs a click; legacy VNC truncates passwords to 8 characters; Remote Management (ARD) overrides Screen Sharing's access list and can reject valid logins.
+- **Trade-off:** port 5900 (SRP account auth) is open on the LAN until the [lockdown](#ssh-and-pf-lockdown).
+
+### Homebrew PATH (`zshenv_homebrew`)
+
+`ssh <host> 'tmux ls'` reads `~/.zshenv` and skips `~/.zshrc` and `~/.zprofile`. Adds a delimited block (removed cleanly by `uninstall`):
+
+```bash
+./macos-agent-server bootstrap --zshenv-homebrew
 ```
 
 ---
 
-## Phase 4 — Opt-In Network & SSH Lockdown
+## Human-Only Steps (Apple & OAuth Limits)
 
-Only after verifying **SSH key login** AND **Tailscale connectivity** (or setting `pf.rescue_lan_ip` in `config.json`):
+### Remote Login and SSH Keys (`ssh_enabled`, `ssh_keys`)
+
+macOS requires Full Disk Access to toggle Remote Login from CLI, so enable it once at the console: **System Settings → General → Sharing → Remote Login → On**.
+
+Then, from your workstation, install a key and prove that it works without a password:
 
 ```bash
-# 1. Key-only SSH drop-in (validates authorized_keys + StrictModes + sshd -t)
+ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<mac-ip>
+ssh <user>@<mac-ip> 'chmod go-w ~ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys'
+ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no <user>@<mac-ip> hostname
+```
+
+**Trade-off:** port 22 accepts passwords from the LAN until the [lockdown](#ssh-and-pf-lockdown).
+
+### Tailscale (`tailscale`)
+
+Run it as a root daemon so it connects at boot, before anyone logs in. The Mac App Store app connects only after login.
+
+```bash
+brew install tailscale
+sudo brew services start tailscale
+tailscale up
+```
+
+Tailscale's Standalone app with Unattended Mode also works. Then turn off key expiry in the **Tailscale admin console → Machines → this Mac → Disable key expiry**; otherwise the Mac drops off the tailnet after about 180 days.
+
+- **Trade-off:** without expiry, access depends on your ACLs and on revoking lost devices yourself.
+- **Remote work:** restart `tailscaled` remotely only with a tested rescue path, such as a verified `pf.rescue_lan_ip` or someone at the Mac.
+- **Moving from `Tailscale.app` to Homebrew:** disable the leftover VPN service with `sudo networksetup -setnetworkserviceenabled "Tailscale" off`. If the old `macsys` system extension is still registered, point the CLI at `/var/run/tailscaled.socket`.
+
+### Passwordless `sudo` (optional)
+
+An agent without a terminal needs it to apply root modules and fully check `pf` and `ssh`. **Trade-off:** every process running as your user can become root. Scope it in `/etc/sudoers.d/`.
+
+### First-Launch Approvals (`orbstack_quarantine`)
+
+Open each login item (OrbStack, Docker, desktop agents) once through Screen Sharing so Gatekeeper approves it. Until then it can hang after a reboot.
+
+Homebrew 7 quarantines every cask it downloads. If an app stays quarantined after you open it, check its signature, then swap in a clean copy:
+
+```bash
+codesign -dvv /Applications/OrbStack.app   # confirm the developer before continuing
+ditto /Applications/OrbStack.app /Applications/OrbStack-clean.app
+xattr -dr com.apple.quarantine /Applications/OrbStack-clean.app
+rm -rf /Applications/OrbStack.app && mv /Applications/OrbStack-clean.app /Applications/OrbStack.app
+```
+
+CLI casks such as `codex` can hang silently for the same reason. Clear them by hand, or set `tidy.unquarantine_casks` to `"auto"`, which removes the Gatekeeper check on Homebrew CLI casks.
+
+### External Disks
+
+The first access to `/Volumes/<disk>` from an agent or SSH session can block until someone clicks **Allow** on the console. Trigger it once through Screen Sharing, or pre-approve it with an MDM profile.
+
+### Display (`display`)
+
+Screen Sharing usually provides a virtual display. If `inspect` reports no display and GUI automation stalls after a cold boot, use BetterDisplay or an HDMI dummy plug.
+
+### MDM (`mdm`, optional)
+
+Only an MDM can pre-approve privacy prompts and silence Notification Center. **Trade-off:** whoever controls the MDM server controls the Mac. Follow [`mdm/nanomdm-docker/README.md`](../mdm/nanomdm-docker/README.md); Screen Recording and Input Monitoring still need one manual toggle.
+
+---
+
+## SSH and PF Lockdown
+
+Do this last, one module at a time. Keep your current session open, and test each step from a second terminal.
+
+**1. Key-only SSH.** Requires the key login test [above](#remote-login-and-ssh-keys-ssh_enabled-ssh_keys) to have passed.
+
+```bash
+./macos-agent-server apply --dry-run --only ssh --config config.json
 ./macos-agent-server apply --only ssh --config config.json
+```
 
-# 2. LAN PF anchor blocking TCP 22 & 5900 on LAN (Tailscale stays open)
-#    Use --pf-rollback-seconds 60: verify SSH over Tailscale in a second terminal,
-#    then press ENTER; otherwise PF automatically rolls back (including on SIGHUP/disconnect).
+Open a new SSH session before continuing.
+
+**2. Close ports 22 and 5900 on the LAN.** Requires working SSH over Tailscale, or a `pf.rescue_lan_ip` you have connected from.
+
+```bash
+./macos-agent-server apply --dry-run --only pf --config config.json
 ./macos-agent-server apply --only pf --pf-rollback-seconds 60 --config config.json
 ```
 
----
+Open a new SSH session over Tailscale, or from the rescue address, then press Enter in the first terminal within 60 seconds. Otherwise the rules are removed, including when the first session disconnects. The confirmation needs an interactive terminal: without one, the rules are removed immediately and the command fails.
 
-## Phase 5 — Optional Local MDM (Zero TCC Popups & Quiet Notifications)
-
-If you run autonomous agents or Computer Use and want zero TCC privacy popups and zero Notification Center banners:
-
-1. Stand up local NanoMDM following [`mdm/nanomdm-docker/README.md`](../mdm/nanomdm-docker/README.md) (User-Approved MDM is sufficient — no Apple Business Manager required).
-2. Generate least-privilege `.mobileconfig` profiles:
-   ```bash
-   ./macos-agent-server mdm-profiles --out-dir ./profiles --config config.json
-   plutil -lint ./profiles/*.mobileconfig
-   ```
-3. Push both profiles via NanoMDM. Note: Apple requires a human to toggle **Screen Recording** and **Input Monitoring** once in System Settings even with MDM PPPC (`AllowStandardUserToSetSystemService`).
-
----
-
-## Phase 6 — Unattended Reboot Verification Drill
-
-Never assume a headless server recovers after a power cut until you prove it once while you can still reach the machine physically:
+**3. Verify.** `check` does not accept `--pf-rollback-seconds`.
 
 ```bash
-# 1. Reboot the Mac
-sudo reboot
+./macos-agent-server check --only ssh,pf --config config.json
 ```
 
-Wait ~60–90 seconds, then reconnect over Tailscale SSH (without touching the keyboard/mouse on the Mac) and run:
+---
+
+## Reboot Drill
+
+Run it once while you can still reach the Mac:
+
+1. `sudo reboot`, then leave the keyboard and mouse alone.
+2. After 60 to 90 seconds, reconnect with SSH over Tailscale. With FileVault on, unlock it from the LAN first.
+3. Run both commands, passing `check` the module flags you applied:
 
 ```bash
-cd ~/macos-agent-server
 ./macos-agent-server inspect --readiness
-./macos-agent-server check --config config.json [your applied flags]
-launchctl print gui/$(id -u) | head -n 5   # confirms Auto-Login opened gui/<uid>
-tmux ls 2>&1 || true                       # confirms launchd tmux if enabled
+./macos-agent-server check --config config.json <selection>
 ```
 
-If every check passes and `inspect --readiness` reports zero unexpected warnings, your Mac is genuinely ready for 24/7 unattended operation.
+The drill passes when `check` reports 0 failures and `inspect` warns only about settings you chose to leave. With Automatic Login off, user LaunchAgents fail the check until you log in through Screen Sharing.

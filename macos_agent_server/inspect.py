@@ -427,7 +427,7 @@ def build_readiness_checklist(
                 "Turning FileVault off leaves the internal volume unencrypted at rest — only disable on a physically "
                 "secured host. On macOS 26+ Apple Silicon, you can keep FileVault ON and use pre-boot SSH unlock instead."
             ),
-            "action": "System Settings -> Privacy & Security -> FileVault (turn off for zero-touch reboots, or keep on and configure macOS 26+ pre-boot SSH).",
+            "action": "Interactive TTY: `./macos-agent-server bootstrap --disable-filevault` (or keep FileVault ON and use macOS 26+ pre-boot SSH unlock).",
         })
     elif fv is False:
         items.append({
@@ -455,7 +455,7 @@ def build_readiness_checklist(
                 "status": "warn",
                 "summary": "Automatic login is OFF (user LaunchAgents & GUI apps will not start after reboot)",
                 "security_tradeoff": "Enabling automatic login auto-unlocks the console on boot (only possible with FileVault off and only safe on a physically secured host).",
-                "action": "System Settings -> Users & Groups -> Automatically log in as <your user>.",
+                "action": "Interactive TTY (after FileVault is off): `./macos-agent-server bootstrap --auto-login`.",
             })
 
     # 3. Screen lock
@@ -466,7 +466,7 @@ def build_readiness_checklist(
             "status": "warn",
             "summary": "Screen lock on wake/screensaver is ON (can block headless GUI/Computer Use)",
             "security_tradeoff": "Disabling screen lock means anyone with physical console access gets an unlocked session.",
-            "action": "System Settings -> Lock Screen -> Require password after screen saver begins or display is turned off -> Never.",
+            "action": "Interactive TTY: `./macos-agent-server bootstrap --disable-screen-lock`.",
         })
     elif sl is False:
         items.append({
@@ -548,7 +548,7 @@ def build_readiness_checklist(
             "status": "warn",
             "summary": "Apple Screen Sharing is OFF (no GUI fallback if SSH or a macOS consent prompt blocks)",
             "security_tradeoff": "Opens port 5900 (SRP account auth); keep legacy VNC off and block LAN port 5900 with `pf`.",
-            "action": "System Settings -> General -> Sharing -> Screen Sharing -> ON (do NOT enable legacy VNC password).",
+            "action": "Run `./macos-agent-server bootstrap --screen-sharing` (enables Screen Sharing and turns ARD + legacy VNC off).",
         })
 
     rm = detected.get("remote_management") or {}
@@ -563,7 +563,7 @@ def build_readiness_checklist(
             "status": "warn",
             "summary": f"Risky remote management active: {', '.join(bad)}",
             "security_tradeoff": "Legacy VNC truncates passwords to an 8-char DES hash; ARD silently overrides Screen Sharing ACLs.",
-            "action": "Disable Remote Management in System Settings -> General -> Sharing (keep only Screen Sharing without VNC password).",
+            "action": "Run `./macos-agent-server bootstrap --screen-sharing` (deactivates ARD, disables legacy VNC, keeps Screen Sharing on).",
         })
     elif is_darwin:
         items.append({
@@ -618,7 +618,7 @@ def build_readiness_checklist(
             "status": "warn",
             "summary": f"Primary network is Wi-Fi ({pn.get('interface')})",
             "security_tradeoff": "Reliability risk: Wi-Fi drops, power-save glitches, and pre-boot reconnect failures are common on unattended servers.",
-            "action": "Connect wired Ethernet and place Ethernet above Wi-Fi in System Settings -> Network -> Service Order.",
+            "action": "Connect wired Ethernet, then run `./macos-agent-server bootstrap --ethernet-first`.",
         })
     elif pn.get("interface"):
         items.append({
@@ -636,7 +636,7 @@ def build_readiness_checklist(
                 "id": "zshenv_homebrew",
                 "status": "ok",
                 "summary": "`/opt/homebrew/bin` is configured in ~/.zshenv",
-                "security_tradeoff": "Non-interactive SSH commands and LaunchAgents can resolve Homebrew tools.",
+                "security_tradeoff": "Non-interactive SSH commands can resolve Homebrew tools.",
                 "action": "",
             })
         else:
@@ -645,7 +645,7 @@ def build_readiness_checklist(
                 "status": "warn",
                 "summary": "Homebrew is installed but `/opt/homebrew/bin` is missing from ~/.zshenv",
                 "security_tradeoff": "Non-interactive SSH commands (`ssh host 'tmux ls'`) fail to find brew/AI CLIs without PATH in ~/.zshenv.",
-                "action": "Add `export PATH=\"/opt/homebrew/bin:/opt/homebrew/sbin:$PATH\"` to `~/.zshenv`.",
+                "action": "Run `./macos-agent-server bootstrap --zshenv-homebrew`.",
             })
 
     # 10. Display
