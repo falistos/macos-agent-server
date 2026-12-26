@@ -29,10 +29,17 @@ def check_power(_cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
         parts = line.strip().split()
         if len(parts) >= 2:
             kv[parts[0]] = parts[1]
-    for key in ("sleep", "disksleep", "displaysleep", "womp", "autorestart", "powernap"):
+    for key in ("sleep", "disksleep", "displaysleep", "powernap"):
         expected = str(PMSET_SETTINGS[key])
         actual = kv.get(key, "missing")
         results.append((f"pmset.{key}", rc == 0 and actual == expected, f"actual={actual} expected={expected}"))
+    for key in ("womp", "autorestart"):
+        expected = str(PMSET_SETTINGS[key])
+        if key in kv:
+            actual = kv[key]
+            results.append((f"pmset.{key}", rc == 0 and actual == expected, f"actual={actual} expected={expected}"))
+        else:
+            results.append((f"pmset.{key}", rc == 0, "not exposed on this hardware"))
     rc, sw = cmd_out([
         "/usr/bin/defaults", "read",
         "/Library/Preferences/com.apple.SoftwareUpdate",

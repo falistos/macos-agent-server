@@ -278,7 +278,6 @@ class TestRenderedArtifacts(unittest.TestCase):
         support = plists.root_support_dir(cfg["label_prefix"])
         generated = [
             plists.build_sysctl_plist(cfg),
-            plists.build_limit_maxfiles_plist(cfg),
             plists.build_headless_boot_plist(cfg),
             plists.build_fseventsd_plist(cfg, str(support / "fseventsd-recycle")),
             plists.build_pf_plist(cfg, "/etc/pf.anchors/local.macos-agent-server.lan"),
@@ -292,26 +291,30 @@ class TestRenderedArtifacts(unittest.TestCase):
             self.assertEqual(parsed["Label"], pl["Label"])
             self.assertTrue(parsed["Label"].startswith("local.macos-agent-server."))
 
+        # sysctl daemon runs `launchctl limit maxfiles` BEFORE `sysctl -w` so maxfilesperproc is preserved
+        sc_cmd = " ".join(generated[0]["ProgramArguments"])
+        self.assertLess(sc_cmd.index("launchctl limit maxfiles"), sc_cmd.index("/usr/sbin/sysctl -w"))
+
         # tmux plist: Interactive, KeepAlive, raised SoftResourceLimits.NumberOfFiles
-        tmux_pl = generated[8]
+        tmux_pl = generated[7]
         self.assertEqual(tmux_pl["ProcessType"], "Interactive")
         self.assertIs(tmux_pl["KeepAlive"], True)
         self.assertEqual(tmux_pl["SoftResourceLimits"]["NumberOfFiles"], 1048576)
 
         # PF daemon uses `pfctl -e` (not `-E` token which disables on exit)
-        pf_cmd = " ".join(generated[4]["ProgramArguments"])
+        pf_cmd = " ".join(generated[3]["ProgramArguments"])
         self.assertIn("/sbin/pfctl -e", pf_cmd)
         self.assertNotIn(" -E", pf_cmd)
 
         # Tidy & Reaper plists: RunAtLoad=False, ProcessType=Background, LowPriorityIO=True on tidy
+        self.assertIs(generated[5]["RunAtLoad"], False)
+        self.assertEqual(generated[5]["ProcessType"], "Background")
+        self.assertIs(generated[5]["LowPriorityIO"], True)
         self.assertIs(generated[6]["RunAtLoad"], False)
         self.assertEqual(generated[6]["ProcessType"], "Background")
-        self.assertIs(generated[6]["LowPriorityIO"], True)
-        self.assertIs(generated[7]["RunAtLoad"], False)
-        self.assertEqual(generated[7]["ProcessType"], "Background")
 
         # Tidy env passes UTF-8 locale, explicit "none" for empty root lists, and safe defaults
-        tidy_env = generated[6]["EnvironmentVariables"]
+        tidy_env = generated[5]["EnvironmentVariables"]
         self.assertEqual(tidy_env["LANG"], "en_US.UTF-8")
         self.assertEqual(tidy_env["AGENT_TIDY_SKIP_CLEANERS"], "cargo,gradle")
         self.assertEqual(tidy_env["AGENT_TIDY_CHECKOUTS"], "none")
@@ -321,7 +324,7 @@ class TestRenderedArtifacts(unittest.TestCase):
         self.assertEqual(tidy_env["AGENT_TIDY_UNQUARANTINE_CASKS"], "off")
 
         # Reaper env
-        reaper_env = generated[7]["EnvironmentVariables"]
+        reaper_env = generated[6]["EnvironmentVariables"]
         self.assertEqual(reaper_env["AGENT_REAPER_KEEP_GUI_APPS"], "Safari")
         self.assertNotIn("AGENT_REAPER_EPHEMERAL_GUI_APPS", reaper_env)
         cfg["reaper"]["ephemeral_gui_apps"] = ["Preview"]

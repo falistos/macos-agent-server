@@ -17,12 +17,12 @@ PMSET_SETTINGS: dict[str, int] = {
     "displaysleep": 0,
     "standby": 0,
     "powernap": 0,
-    "SleepServices": 0,
     "womp": 1,
     "autorestart": 1,
     "tcpkeepalive": 1,
     "ttyskeepawake": 1,
 }
+PMSET_CORE_KEYS = frozenset({"sleep", "disksleep", "displaysleep", "standby", "powernap", "tcpkeepalive", "ttyskeepawake"})
 
 # (domain, key, type, value, current_host)
 UI_DEFAULTS: list[tuple[str, str, str, Any, bool]] = [
