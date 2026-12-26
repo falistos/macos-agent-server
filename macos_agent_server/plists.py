@@ -51,32 +51,25 @@ def render_ssh_hardening(cfg: dict[str, Any], current_user: str | None = None) -
 
 
 def build_sysctl_plist(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Single deterministic boot daemon: raise launchd maxfiles first, then kernel sysctl.
+
+    Order matters on macOS because `launchctl limit maxfiles <soft> <hard>` overwrites
+    `kern.maxfilesperproc` down to `<soft>`; running `sysctl -w` afterwards preserves both.
+    """
     prefix = validate_label_prefix(cfg["label_prefix"])
     sc = cfg["sysctl"]
+    soft = int(sc["launchd_maxfiles_soft"])
+    maxfiles = int(sc["maxfiles"])
+    maxfilesperproc = int(sc["maxfilesperproc"])
+    somaxconn = int(sc["somaxconn"])
     return {
         "Label": f"{prefix}.sysctl",
         "ProgramArguments": [
-            "/usr/sbin/sysctl",
-            "-w",
-            f"kern.ipc.somaxconn={int(sc['somaxconn'])}",
-            f"kern.maxfiles={int(sc['maxfiles'])}",
-            f"kern.maxfilesperproc={int(sc['maxfilesperproc'])}",
-        ],
-        "RunAtLoad": True,
-    }
-
-
-def build_limit_maxfiles_plist(cfg: dict[str, Any]) -> dict[str, Any]:
-    prefix = validate_label_prefix(cfg["label_prefix"])
-    sc = cfg["sysctl"]
-    return {
-        "Label": f"{prefix}.limit.maxfiles",
-        "ProgramArguments": [
-            "/bin/launchctl",
-            "limit",
-            "maxfiles",
-            str(int(sc["launchd_maxfiles_soft"])),
-            str(int(sc["maxfiles"])),
+            "/bin/sh",
+            "-c",
+            f"/bin/launchctl limit maxfiles {soft} {maxfiles} >/dev/null 2>&1 || true; "
+            f"/usr/sbin/sysctl -w kern.ipc.somaxconn={somaxconn} "
+            f"kern.maxfiles={maxfiles} kern.maxfilesperproc={maxfilesperproc}",
         ],
         "RunAtLoad": True,
     }

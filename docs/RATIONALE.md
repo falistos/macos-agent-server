@@ -36,7 +36,6 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 | `pmset -a displaysleep 0` | `0` | Keeps the display pipeline awake for Screen Sharing / Computer Use. |
 | `pmset -a standby 0` | `0` | Disables deep standby transitions that drop VPN/TCP tunnels. |
 | `pmset -a powernap 0` | `0` | Stops periodic Power Nap sync wakeups. |
-| `pmset -a SleepServices 0` | `0` | Disables sleep-proxy background transitions. |
 | `pmset -a womp 1` | `1` | Enables Wake-on-LAN to wake the Mac from sleep (note: WoL does **not** power on a fully shut-down Mac; `autorestart 1` handles power-loss recovery). |
 | `pmset -a autorestart 1` | `1` | Powers the Mac back on automatically after a mains power outage. |
 | `pmset -a tcpkeepalive 1` | `1` | Keeps TCP keepalives active for Tailscale/SSH tunnels. |
@@ -52,9 +51,7 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 
 ## <a id="sysctl"></a>2. `sysctl` — Kernel Socket Backlog, Kernel Maxfiles & launchd Soft Limit
 
-**Default module (sudo).** Installs two `RunAtLoad` root LaunchDaemons:
-- `/Library/LaunchDaemons/<prefix>.sysctl.plist`
-- `/Library/LaunchDaemons/<prefix>.limit.maxfiles.plist`
+**Default module (sudo).** Installs one deterministic `RunAtLoad` root LaunchDaemon (`/Library/LaunchDaemons/<prefix>.sysctl.plist`) that raises `launchctl limit maxfiles` first and then applies kernel `sysctl -w` (running `launchctl limit maxfiles` afterwards would overwrite `kern.maxfilesperproc` down to the soft limit):
 
 | Parameter | Stock macOS | Configured | Why it exists |
 | --- | --- | --- | --- |

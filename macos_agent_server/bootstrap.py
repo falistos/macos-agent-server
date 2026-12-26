@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .inspect import parse_screen_lock_status
 from .system import cmd_out, run_cmd
 
 ZSHENV_START = "# >>> macos-agent-server >>>"
@@ -213,10 +214,18 @@ def bootstrap_auto_login(username: str | None = None, *, dry_run: bool = False) 
             )
         _require_tty("--auto-login")
     _run_interactive(
-        ["/usr/sbin/sysadminctl", "-autologin", "set", "-userName", target_user, "-password", "-", "interactive"],
+        ["/usr/sbin/sysadminctl", "-autologin", "set", "-userName", target_user, "-password", "-"],
         sudo=True,
         dry_run=dry_run,
     )
+    if not dry_run:
+        # sysadminctl can return exit code 0 even when authentication or options fail; verify actual state.
+        rc_al, al_out = cmd_out(["/usr/bin/defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
+        if rc_al != 0 or al_out.strip() != target_user:
+            raise RuntimeError(
+                f"Automatic Login did not take effect for {target_user!r} (autoLoginUser={al_out.strip() or 'unset'}). "
+                "Verify password and FileVault status, or set it in System Settings -> Users & Groups."
+            )
     return f"automatic login enabled for {target_user}" if not dry_run else f"dry-run ({target_user})"
 
 
@@ -228,4 +237,11 @@ def bootstrap_disable_screen_lock(*, dry_run: bool = False) -> str:
     if not dry_run:
         _require_tty("--disable-screen-lock")
     _run_interactive(["/usr/sbin/sysadminctl", "-screenLock", "off", "-password", "-"], sudo=False, dry_run=dry_run)
+    if not dry_run:
+        rc_sl, sl_out = cmd_out(["/usr/sbin/sysadminctl", "-screenLock", "status"])
+        if rc_sl != 0 or parse_screen_lock_status(sl_out) is not False:
+            raise RuntimeError(
+                f"Screen Lock did not turn off (status: {sl_out or f'rc={rc_sl}'}). "
+                "Verify your account password and retry."
+            )
     return "screen lock disabled" if not dry_run else "dry-run"

@@ -20,7 +20,6 @@ from .plists import (
     build_bloat_plist,
     build_fseventsd_plist,
     build_headless_boot_plist,
-    build_limit_maxfiles_plist,
     build_pf_plist,
     build_reaper_plist,
     build_sysctl_plist,
@@ -34,6 +33,7 @@ from .plists import (
 from .system import (
     BLOAT_AGENTS,
     GIT_SETTINGS,
+    PMSET_CORE_KEYS,
     PMSET_SETTINGS,
     SCRIPTS_DIR,
     UI_DEFAULTS,
@@ -233,7 +233,18 @@ def apply_power(_cfg: dict[str, Any], dry_run: bool) -> None:
     pm_args = ["/usr/bin/pmset", "-a"]
     for k, v in PMSET_SETTINGS.items():
         pm_args += [k, str(v)]
-    run_cmd(pm_args, sudo=True, dry_run=dry_run, check=not dry_run)
+    if dry_run:
+        run_cmd(pm_args, sudo=True, dry_run=True)
+    else:
+        res = run_cmd(pm_args, sudo=True, dry_run=False, check=False)
+        if res.returncode != 0:
+            # Fall back to per-key pmset so one unsupported hardware key never aborts core power settings.
+            for k, v in PMSET_SETTINGS.items():
+                r_key = run_cmd(["/usr/bin/pmset", "-a", k, str(v)], sudo=True, dry_run=False, check=False)
+                if r_key.returncode != 0:
+                    if k in PMSET_CORE_KEYS:
+                        raise RuntimeError(f"pmset failed for required key {k}={v}: {(r_key.stderr or r_key.stdout).strip()}")
+                    print(f"  WARNING: pmset key {k}={v} not supported on this hardware; skipping.")
     run_cmd(["/usr/sbin/systemsetup", "-setrestartpowerfailure", "on"], sudo=True, dry_run=dry_run)
     run_cmd(["/usr/sbin/systemsetup", "-setrestartfreeze", "on"], sudo=True, dry_run=dry_run)
     sw_plist = "/Library/Preferences/com.apple.SoftwareUpdate"
@@ -247,24 +258,43 @@ def apply_power(_cfg: dict[str, Any], dry_run: bool) -> None:
 
 
 def apply_sysctl(cfg: dict[str, Any], dry_run: bool) -> None:
+    prefix = validate_label_prefix(cfg["label_prefix"])
+    sc = cfg["sysctl"]
+
+    # Clean up legacy separate limit.maxfiles daemon so it cannot race with sysctl at boot.
+    legacy_label = f"{prefix}.limit.maxfiles"
+    legacy_dest = Path("/Library/LaunchDaemons") / f"{legacy_label}.plist"
+    if not dry_run and legacy_dest.exists():
+        run_cmd(["launchctl", "bootout", f"system/{legacy_label}"], sudo=True, dry_run=False)
+        run_cmd(["rm", "-f", str(legacy_dest)], sudo=True, dry_run=False)
+
     sc_plist = build_sysctl_plist(cfg)
     sc_dest = Path("/Library/LaunchDaemons") / f"{sc_plist['Label']}.plist"
     install_file(plistlib.dumps(sc_plist), sc_dest, mode=0o644, sudo=True, dry_run=dry_run)
     bootstrap_daemon(sc_dest, sc_plist["Label"], dry_run=dry_run)
-    run_cmd(sc_plist["ProgramArguments"], sudo=True, dry_run=dry_run, check=not dry_run)
 
-    lim_plist = build_limit_maxfiles_plist(cfg)
-    lim_dest = Path("/Library/LaunchDaemons") / f"{lim_plist['Label']}.plist"
-    install_file(plistlib.dumps(lim_plist), lim_dest, mode=0o644, sudo=True, dry_run=dry_run)
-    bootstrap_daemon(lim_dest, lim_plist["Label"], dry_run=dry_run)
-    if not dry_run:
-        res = run_cmd(lim_plist["ProgramArguments"], sudo=True, dry_run=False, check=False)
+    # Apply immediately in deterministic order: launchctl limit first, then sysctl -w
+    # (launchctl limit maxfiles overwrites kern.maxfilesperproc down to its soft limit).
+    lim_cmd = ["/bin/launchctl", "limit", "maxfiles", str(int(sc["launchd_maxfiles_soft"])), str(int(sc["maxfiles"]))]
+    sysctl_cmd = [
+        "/usr/sbin/sysctl",
+        "-w",
+        f"kern.ipc.somaxconn={int(sc['somaxconn'])}",
+        f"kern.maxfiles={int(sc['maxfiles'])}",
+        f"kern.maxfilesperproc={int(sc['maxfilesperproc'])}",
+    ]
+    if dry_run:
+        run_cmd(lim_cmd, sudo=True, dry_run=True)
+        run_cmd(sysctl_cmd, sudo=True, dry_run=True)
+    else:
+        res = run_cmd(lim_cmd, sudo=True, dry_run=False, check=False)
         if res.returncode != 0:
             print(
                 f"  WARNING: launchctl limit maxfiles was rejected by macOS/SIP "
                 f"({(res.stderr or res.stdout).strip() or f'rc={res.returncode}'}). "
                 f"Continuing with remaining modules; set SoftResourceLimits.NumberOfFiles per LaunchAgent if needed."
             )
+        run_cmd(sysctl_cmd, sudo=True, dry_run=False, check=True)
 
 
 def apply_spotlight(cfg: dict[str, Any], dry_run: bool) -> None:
