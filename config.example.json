@@ -1,0 +1,55 @@
+{
+  "org_name": "My Homelab",
+  "label_prefix": "local.macos-agent-server",
+  "sysctl": {
+    "somaxconn": 2048,
+    "maxfiles": 524288,
+    "maxfilesperproc": 262144,
+    "launchd_maxfiles_soft": 65536
+  },
+  "fseventsd_max_bytes": 1073741824,
+  "tidy": {
+    "interval_seconds": 300,
+    "low_gb": 80,
+    "alert_gb": 40,
+    "log_max_mb": 20,
+    "ntfy_url": "",
+    "worktree_roots": [],
+    "checkout_roots": [],
+    "unquarantine_casks": "off",
+    "docker_builder_prune": false,
+    "trim_all_user_logs": false,
+    "skip_cleaners": []
+  },
+  "reaper": {
+    "interval_seconds": 1800,
+    "cli_idle_hours": 4.0,
+    "gui_idle_hours": 0.5,
+    "screen_lock_path": "~/.local/state/screen.lock",
+    "extra_agents": [],
+    "protected_ancestors": [],
+    "ephemeral_gui_apps": [],
+    "window_close_apps": [],
+    "keep_gui_apps": []
+  },
+  "pf": {
+    "interfaces": ["en0", "en1"],
+    "blocked_ports": [22, 5900],
+    "rescue_lan_ip": ""
+  },
+  "ssh": {
+    "allow_users": []
+  },
+  "tmux": {
+    "maxfiles": 1048576
+  },
+  "mdm": {
+    "org_name": "My Homelab",
+    "profile_prefix": "local.macos-agent-server",
+    "apps": [],
+    "managed_label_prefixes": [
+      "local.macos-agent-server.",
+      "homebrew.mxcl."
+    ]
+  }
+}

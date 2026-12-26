@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check Python and shell scripts
+        run: |
+          python3 -m py_compile macos-agent-server macos_agent_server/*.py scripts/*.py tests/*.py
+          for s in scripts/*.sh; do
+            sh -n "$s"
+          done
+
+      - name: Run unit, contract, and non-deletion tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Exercise CLI inspect, preview, explain, init-config, and dry-runs
+        run: |
+          ./macos-agent-server inspect --json > /dev/null
+          ./macos-agent-server inspect --json --redact > /dev/null
+          ./macos-agent-server list-modules --json > /dev/null
+          ./macos-agent-server explain > /dev/null
+          ./macos-agent-server preview --config config.example.json > /dev/null
+          cfg=$(mktemp /tmp/ci-config.XXXXXX.json)
+          ./macos-agent-server init-config --output "$cfg" --force
+          ./macos-agent-server apply --dry-run --include-maintenance --include-pf --include-ssh --include-tmux --config "$cfg"
+          ./macos-agent-server uninstall --dry-run --restore --re-enable-spotlight --config "$cfg"
+          rm -f "$cfg"
+
+      - name: Validate generated MDM profiles (plistlib XML + plutil when available)
+        run: |
+          out=$(mktemp -d)
+          ./macos-agent-server mdm-profiles --out-dir "$out" --config config.example.json
+          python3 - "$out/pppc.mobileconfig" "$out/server-quiet.mobileconfig" <<'EOF'
+          import pathlib, plistlib, sys
+          for p in sys.argv[1:]:
+              data = plistlib.loads(pathlib.Path(p).read_bytes())
+              assert data["PayloadType"] == "Configuration"
+              assert data["PayloadContent"], p
+          EOF
+          if command -v plutil >/dev/null 2>&1; then
+            plutil -lint "$out/pppc.mobileconfig" "$out/server-quiet.mobileconfig"
+          fi
+          rm -rf "$out"
