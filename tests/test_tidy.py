@@ -96,7 +96,6 @@ class TestAgentTidy(unittest.TestCase):
             self.assertFalse(tidy.trim_log_file(lf, max_mb=1, keep_lines=100, dry=False))
 
     def test_holds_work_protects_local_repo_without_remote_indefinitely(self):
-        # Regression test for P0.2: a local-only repo (no remote) holds unpushed work forever
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "local-only"
             repo.mkdir()
@@ -169,7 +168,6 @@ class TestAgentTidy(unittest.TestCase):
             self.assertTrue(tidy.holds_work(clone))
 
     def test_is_safely_deletable_build_dir_requires_gitignored_untracked_and_no_nested_git(self):
-        # Regression test for P0.2 & P0.4: unignored build/ OR ignored dist/ with nested .git must NEVER be deleted
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "proj"
             repo.mkdir()
@@ -199,7 +197,6 @@ class TestAgentTidy(unittest.TestCase):
             self.assertFalse(tidy.is_safely_deletable_build_dir(repo, unignored_build))
 
     def test_inside_handles_symlinks_and_lsof_utf8_escapes(self):
-        # Regression tests for P0.3 (symlinks) and P0.5 (accented UTF-8 paths in lsof)
         self.assertEqual(tidy.unescape_lsof_path("/tmp/proj\\xc3\\xa9t/file.txt"), "/tmp/projét/file.txt")
         with tempfile.TemporaryDirectory() as tmp:
             real_dir = Path(tmp) / "real_projét"
@@ -231,16 +228,21 @@ class TestAgentTidy(unittest.TestCase):
             tidy._remove_cache_dir_if_idle(cdir, [os.path.realpath(cdir / "mcp.js")], "cache-npx")
             self.assertTrue(cdir.exists())
 
-    def test_podman_never_invoked_and_docker_opt_in_only(self):
-        # Regression test for P0.1: podman is never invoked even when docker_builder_prune=True
+    def test_docker_builder_prune_guards(self):
+        # Disabled by default and never runs in routine mode
+        with mock.patch.object(tidy, "run") as mock_run:
+            tidy.tidy_container_builder_cache(tidy.ROUTINE, pressure=False)
+            tidy.tidy_container_builder_cache(tidy.PRESSURE, pressure=True)
+            mock_run.assert_not_called()
+
+        # Even when opted in, remote Docker context must not run builder prune (and podman is never called)
         with mock.patch.object(tidy, "ALLOW_DOCKER_BUILDER_PRUNE", True), mock.patch.object(
             tidy, "is_local_docker_context", return_value=False
         ), mock.patch.object(tidy, "run") as mock_run:
             tidy.tidy_container_builder_cache(tidy.CRITICAL, pressure=True)
             mock_run.assert_not_called()
 
-    def test_lsof_failure_returns_none_and_aborts_open_path_steps(self):
-        # Regression test for P0.2: failed lsof must never be treated as "nothing open"
+    def test_lsof_failure_returns_none(self):
         with mock.patch.object(tidy, "run", return_value=(1, "")):
             self.assertIsNone(tidy.open_paths())
 
@@ -248,13 +250,6 @@ class TestAgentTidy(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_TIDY_CHECKOUTS": "none", "AGENT_TIDY_WORKTREES": "none"}):
             self.assertEqual(tidy.checkout_roots(), [])
             self.assertEqual(tidy.worktree_roots(), [])
-
-    def test_docker_builder_prune_disabled_by_default_and_never_in_routine(self):
-        # Regression test for P0.1: routine pass never invokes docker; opt-in disabled by default
-        with mock.patch.object(tidy, "run") as mock_run:
-            tidy.tidy_container_builder_cache(tidy.ROUTINE, pressure=False)
-            tidy.tidy_container_builder_cache(tidy.PRESSURE, pressure=True)
-            mock_run.assert_not_called()
 
     def test_is_local_docker_context_inspects_real_endpoint(self):
         # Even if a context is named "orbstack", an ssh:// or tcp:// endpoint MUST fail safe
@@ -271,7 +266,7 @@ class TestAgentTidy(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "ssh://example.invalid"}):
             self.assertFalse(tidy.is_local_docker_context())
 
-    def test_v3_git_guards_raw_git_copy_mixed_remotes_skip_worktree_and_target_env(self):
+    def test_holds_work_protects_raw_git_mixed_remotes_index_flags_and_env(self):
         import shutil
 
         with tempfile.TemporaryDirectory() as tmp:

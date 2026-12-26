@@ -155,32 +155,14 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 
 ## Safety Guards & Apple Limits
 
-<details>
-<summary><strong>Non-deletion & process safety guarantees (click to expand)</strong></summary>
-
-### `tidy` safety guards
-- **Fail-safe on tool errors, symlinks & UTF-8 paths:** `lsof` runs with UTF-8 locale and `\xNN` unescaping, matching both raw and `realpath()` targets; if `lsof` fails or times out, all open-file-dependent cleanup steps (including cache directory removals) are skipped.
-- **Mount-point protection:** mounted volumes (DMG, SMB, SSHFS) under `/tmp` or any candidate build dir are never traversed or deleted.
-- **Git protection with no expiry:** non-git temp entries owned by your UID in `/tmp`/`$TMPDIR` are pruned after 24h of inactivity (3h under disk pressure). Repositories (including bare repos and raw `.git` copies) without a network push remote, with commits not pushed to a network remote on **any** branch, with a `git stash`, with dirty/untracked/`skip-worktree`/`assume-unchanged` files (overriding `status.showUntrackedFiles=no`), with nested git repos, or with sensitive `.env`/`.envrc` files (including inside `target/`/`build/`/`venv`) are kept indefinitely.
-- **Worktree build directories:** deleted **only** when `git ls-files` is empty, `git check-ignore -q` succeeds (`rc=0`), no nested `.git` repo, mount point, or `.env`/`.envrc` file exists inside, no open files are held, and the worktree is idle.
-- **Containers:** **never** runs `container prune`, `volume prune`, `image prune`, or any `podman` prune (`podman builder prune -af` aliases `image prune -af`). Optional Docker `builder prune` is disabled by default (`docker_builder_prune: false`), runs only under disk pressure, and verifies that the active Docker endpoint is a local `unix://` socket (`docker context inspect`).
-- **Log trimming:** streams from EOF in bounded 64 KiB chunks (max 4 MiB RAM) and by default only trims `macos-agent-server-*.log`.
-- **Gatekeeper quarantine:** stripping `com.apple.quarantine` on Homebrew CLI casks is **off** by default (`unquarantine_casks: "off"`).
-
-### `reaper` safety guards
-- **Own UID & PID-reuse safe:** scans only `ps -U <uid>`, keys CPU history by `(pid, lstart)`, re-verifies `lstart` right before `SIGTERM`, and never sends `SIGHUP` to parent shells or kills `tmux`.
-- **Most recent activity wins:** combines native session logs (`claude`, `codex`, `gemini`, `opencode`, `aider`, `cursor-agent`, `copilot`), controlling TTY `atime`/`mtime`, and persisted CPU seconds using `max()`.
-- **Server/MCP & active child protection:** protects `mcp serve`, `mcp-server`, `opencode serve`, `remote-control`, `app-server`, IDE/agent supervisors (VS Code, Cursor, Conductor, Superset, Crystal, Zed, T3 Code / `t3 serve`), and processes with active tool or interactive-shell children.
-- **Privacy-safe logs:** logs only PID, agent name, and idle hours (never CLI arguments or prompts).
-- **GUI cleanup is opt-in (empty lists by default):** when configured, runs only if `HIDIdleTime >= gui_idle_hours`, `screen.lock` is neither held nor recent, **and** Apple Screen Sharing (`screensharingd`/`ScreensharingAgent`) is inactive.
-
-</details>
+- **`tidy`:** fail-safe on `lsof` errors, protects mounted volumes, keeps git repos with unpushed work / stashes / dirty files / `.env*` indefinitely, deletes worktree build dirs only when `git check-ignore` matches and untracked, never prunes containers/volumes or Podman (`docker_builder_prune` and `unquarantine_casks` are off by default). Full details in [`docs/RATIONALE.md#tidy`](docs/RATIONALE.md#tidy).
+- **`reaper`:** own UID only, PID-reuse safe (`lstart`), combines native session logs + TTY + CPU using `max()`, protects MCP servers, IDE supervisors, and active child processes; GUI cleanup is opt-in and skipped during Screen Sharing or active HID/lock. Full details in [`docs/RATIONALE.md#reaper`](docs/RATIONALE.md#reaper).
 
 <details>
 <summary><strong>Apple hard limits (what no script can bypass)</strong></summary>
 
 - **Screen Recording (`ScreenCapture`) & Input Monitoring (`ListenEvent`):** Apple only permits `Authorization: AllowStandardUserToSetSystemService` in MDM PPPC (`Allowed: true` fails with `NSPOSIXErrorDomain Code=22`). A local user toggles the permission once in System Settings.
-- **FileVault & automatic login:** with FileVault enabled, unattended power-loss reboots pause at the pre-boot unlock screen (macOS 26+ Apple Silicon supports password-based pre-boot SSH unlock). `inspect` surfaces both FileVault and `autoLoginUser` status without altering disk encryption.
+- **FileVault & automatic login:** with FileVault enabled, unattended power-loss reboots pause at the pre-boot unlock screen (macOS 26+ Apple Silicon supports password-based pre-boot SSH unlock). `inspect --readiness` audits both states and `bootstrap` offers explicit interactive TTY flags (`--disable-filevault`, `--auto-login`, `--disable-screen-lock`) without ever touching passwords in code.
 - **Unsupervised Macs** reject `com.apple.applicationaccess` AI restriction payloads (`CPProfileManager 134030`).
 
 </details>
