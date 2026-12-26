@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .backup import backup_path, restore_baseline_backup, save_baseline_backup
+from .bootstrap import remove_zshenv_homebrew_block
 from .checks import CHECK_HANDLERS, check_tmux
 from .config import validate_label_prefix
 from .plists import (
@@ -568,6 +569,8 @@ def uninstall_all(
 
     for suffix in ("headless-harden", "tidy", "reaper"):
         checked_rm_file(home / ".local/bin" / f"{prefix}-{suffix}", sudo=False)
+
+    remove_zshenv_homebrew_block(home, dry_run=dry_run)
 
     if restore_backup:
         errors.extend(

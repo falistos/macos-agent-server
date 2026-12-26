@@ -1,98 +1,126 @@
 ---
 name: macos-agent-server-setup
-description: Step-by-step A-to-Z operator skill for AI coding agents to inspect, prepare, harden, and verify a 24/7 headless Apple Silicon Mac server (local or remote over SSH) using falistos/macos-agent-server.
+description: Set up, audit, or change an always-on headless Apple Silicon Mac with macos-agent-server, locally or over SSH. Use when the user wants a Mac turned into a server for AI agents, checked for unattended-reboot readiness, or its modules enabled, verified, or uninstalled.
 ---
 
-# `macos-agent-server` A-to-Z Setup Skill
+# Headless Mac setup
 
-Use this skill when a user asks you to set up, harden, or audit a Mac (Mac mini / Mac Studio) as an always-on headless AI-agent server — either **locally on the target Mac** or **remotely over SSH** from the user's workstation.
+The goal is a Mac that comes back on its own after a power cut. The owner decides every security trade-off; you audit, explain, and execute.
 
-**Golden rules:**
-1. **Never** enable opt-in modules (`bloat`, `fseventsd`, `tidy`, `reaper`, `tmux`, `pf`, `ssh`) without explicit human confirmation.
-2. **Never** change FileVault, Auto-Login, Screen Lock, SSH password auth, or PF firewall rules without first explaining the exact security trade-off in plain language.
-3. **Never** run `sudo ./macos-agent-server ...` (run as the normal user; the CLI invokes `sudo` only for root-scoped steps).
-4. **Never** restart `tailscaled` remotely without a verified fallback path.
+## Guardrails
 
----
+- **Consent:** enable an opt-in module (`bloat`, `fseventsd`, `tidy`, `reaper`, `tmux`, `pf`, `ssh`) only after the owner says yes to that module.
+- **Trade-off first:** before anyone touches FileVault, Automatic Login, Screen Lock, SSH, PF, or MDM, explain what the change fixes and what it exposes.
+- **Normal user:** run the CLI as the Mac's normal user, never `sudo ./macos-agent-server`. It calls `sudo` itself where needed (`apply` and `bootstrap` refuse root).
+- **Keep a way in:** restart `tailscaled` remotely only with a tested rescue path (a verified `pf.rescue_lan_ip`, or someone at the Mac).
 
-## Step 0 — Establish Target & Mode (Local vs Remote SSH)
+## 1. Target and threat model
 
-- Ask (or detect) whether you are running **directly on the target Mac** or **remotely over SSH** (e.g. `ssh <user>@<host>`).
-- If remote: verify `ssh <target> 'uname -sm && which git python3'` first. If the repo is not cloned on the target Mac yet, clone `https://github.com/falistos/macos-agent-server.git` there and run all CLI commands on the target Mac.
-- Confirm the user's **threat model** in one short question: dedicated physically secured home/lab Mac mini vs laptop / shared office (this determines whether FileVault OFF + Auto-Login is appropriate).
+Every command runs on the target Mac. For a remote one, check it first:
 
-## Step 1 — Full Read-Only Discovery & Readiness Audit
+```bash
+ssh <user>@<host> 'uname -sm; xcode-select -p; git --version'
+```
 
-Run on the target Mac (no sudo prompt):
+- Connection refused on a fresh Mac: Remote Login is off, and the owner turns it on at the console.
+- `xcode-select -p` fails: the Command Line Tools are missing (`xcode-select --install`, confirmed in the GUI).
+
+Clone `https://github.com/falistos/macos-agent-server.git` on the target if needed; paths below are relative to that clone. Ask the owner whether the Mac is physically secured (home, lab) or exposed (laptop, shared office, colocation).
+
+Done when the CLI runs on the target and you know which threat model applies.
+
+## 2. Audit
 
 ```bash
 ./macos-agent-server inspect --json
 ```
 
-Read `hardware`, `boot`, `detected`, **`readiness`**, and `warnings`.
+Report every entry in `warnings` and every `readiness` item at `warn`, with its `summary`, `security_tradeoff`, and `action`. Each readiness `id` names a section of `docs/SETUP-GUIDE.md` with the full steps.
 
-Present a concise status summary to the user grouped into:
-1. **Host & tooling** (macOS version, RAM, free disk, battery, AI CLIs, Docker/OrbStack, tmux).
-2. **Unattended Boot & Remote Access Readiness** (every non-`"ok"` item from `readiness`):
-   - **FileVault** (`filevault`) — explain: OFF = zero-touch power-loss reboot but disk unencrypted at rest; ON = encrypted at rest, use macOS 26+ Apple Silicon pre-boot SSH unlock.
-   - **Automatic Login** (`auto_login`) — explain: needed so `gui/<uid>`, LaunchAgents (`tidy`/`reaper`/`bloat`/`tmux`), and GUI apps survive reboot; security trade-off = console unlocks on boot.
-   - **Screen Lock** (`screen_lock`) — explain: needed only for headless GUI / Computer Use on a physically secured host.
-   - **Remote Login (SSH) & keys** (`ssh_enabled`, `ssh_keys`) — verify Ed25519 key login before ever enabling `ssh` hardening.
-   - **Screen Sharing & ARD/Legacy VNC** (`screen_sharing`, `remote_management`) — Screen Sharing ON as GUI fallback, ARD OFF, legacy 8-char DES VNC OFF.
-   - **Tailscale** (`tailscale`) — prefer boot-time root daemon (`tailscaled` via Homebrew or Standalone SysExt) + Key Expiry OFF.
-   - **Network, `~/.zshenv` Homebrew PATH, Display, OrbStack Quarantine** (`primary_network`, `zshenv_homebrew`, `display`, `orbstack_quarantine`).
+`readiness` scores unattended recovery, not security. On an exposed Mac, `filevault: warn` is the right state, and FileVault off or Automatic Login on is a finding even though it reads `ok`.
 
-Walk the user through any **manual Phase 0 items** they choose to fix (exact paths and trade-offs are in `docs/SETUP-GUIDE.md`), then re-run `inspect --json` to confirm they turned `"ok"`.
+These values change the plan:
 
-## Step 2 — Generate & Review `config.json`
+- `hardware.has_battery` is true: recommend `--skip power`.
+- `boot.gui_session_available` is false: `bloat`, `tidy`, `reaper`, and `tmux` cannot load until someone logs in at the console or through Screen Sharing.
+- `boot.sudo_noninteractive` is false and you have no TTY: you can apply only modules without sudo (`--only ui,git`, plus agreed user modules). Give the owner the exact command for the rest.
+
+The CLI automates six of these via explicit opt-in `bootstrap` flags (always preview with `--dry-run` first, after owner consent):
+
+- **Non-interactive (agent can run directly):** `--zshenv-homebrew` (no sudo), `--screen-sharing` (enables Screen Sharing, disables ARD + legacy VNC; sudo), `--ethernet-first` (sudo).
+- **Interactive TTY (Apple prompts for password directly; hand the command to the owner if you have no TTY):** `--disable-filevault`, `--auto-login` (only after FileVault is off), `--disable-screen-lock`.
+
+Only four items strictly require human action outside the CLI: enabling Remote Login before SSH works (TCC/FDA), Tailscale OAuth login + disabling key expiry, Screen Recording / Input Monitoring toggles, and MDM enrollment approval.
+
+After `bootstrap` and any remaining manual steps, run `inspect --json` again.
+
+Done when every `warn` is resolved or explicitly declined by the owner.
+
+## 3. Configure
 
 ```bash
 ./macos-agent-server init-config --output config.json
 ```
 
-Summarize the tailored thresholds (`low_gb`, `alert_gb`), `checkout_roots`, `worktree_roots`, and `pf.interfaces`, and confirm safe defaults (`unquarantine_casks: "off"`, `docker_builder_prune: false`, `trim_all_user_logs: false`, empty `reaper` GUI lists).
+Review the detected disk thresholds, `checkout_roots`, `worktree_roots`, and `pf.interfaces` with the owner, then check:
 
-## Step 3 — Preview Maintenance Targets Before Asking Consent
+- `pf.rescue_lan_ip` is pre-filled with your client's address when you run this over LAN SSH. Keep it only if that address is stable.
+- `unquarantine_casks: "off"`, `docker_builder_prune: false`, `trim_all_user_logs: false`, and empty `ephemeral_gui_apps` / `window_close_apps` are the safe defaults. Change one only at the owner's request; the GUI lists suit only a dedicated Mac running Computer Use.
+- `tidy.ntfy_url` sends the hostname and the 8 largest `~/` directory names to that URL. Use a private, authenticated topic.
 
-If the user is interested in disk/process maintenance, always run `preview` first:
+Done when the owner has approved `config.json`.
+
+## 4. Preview and consent
+
+Before proposing `tidy` or `reaper`, show the owner what they would touch:
 
 ```bash
 ./macos-agent-server preview --config config.json
 ./macos-agent-server preview --only tidy --level pressure --config config.json
 ```
 
-Show the user exactly what `tidy` and `reaper` would touch.
+`--level critical` shows the last disk tier. For CLIs without session logs, `reaper` needs a second run to measure CPU use.
 
-## Step 4 — Ask Explicit Consent Per Group (With Trade-Offs)
+Then get a decision on each line:
 
-Confirm each group separately before running `apply`:
+| Module | Selected by | Tell the owner |
+| --- | --- | --- |
+| `power`, `sysctl`, `spotlight`, `ui`, `git` | default | Spotlight search stops working; macOS upgrades become manual; the console stops locking when idle. Drop any with `--skip`. |
+| `bloat` | `--include-maintenance` | Breaks Photos, iCloud Photos, Siri, Screen Time, and Apple Intelligence. Dedicated servers only. |
+| `fseventsd` | `--include-maintenance` | Root watchdog that restarts `fseventsd` after two readings above 1 GiB; file watchers may need a restart. |
+| `tidy`, `reaper` | `--include-maintenance` | The preview output. |
+| `tmux` | `--include-tmux` | Keeps shared panes alive when an agent session exits. Needs `tmux` installed. |
+| `ssh` | `--include-ssh` | Ends password logins. Only after a key login has been tested. |
+| `pf` | `--include-pf` | Blocks LAN SSH and Screen Sharing. Only with Tailscale active or a verified `pf.rescue_lan_ip`, and with `--pf-rollback-seconds 60` in an interactive terminal. |
 
-1. **Non-destructive baseline** (`power`, `sysctl`, `spotlight`, `ui`, `git`):
-   - If `has_battery: true`, recommend `--skip power`.
-   - Confirm whether to disable Spotlight (`--skip spotlight` if needed).
-2. **Opt-in maintenance & tmux**:
-   - `bloat` (affects Photos, iCloud Photos, Siri, Screen Time, Apple Intelligence — dedicated server only).
-   - `fseventsd` (root watchdog recycling `fseventsd` after 2 readings > 1 GiB).
-   - `tidy` & `reaper` (based on Step 3 preview).
-   - `tmux` (`--include-tmux`, if `tmux_installed` is true).
-3. **Opt-in SSH & PF firewall lockdown** (only after `ssh_keys` is `"ok"` and Tailscale or `pf.rescue_lan_ip` is verified):
-   - `ssh` (`--include-ssh`): key-only SSH drop-in.
-   - `pf` (`--include-pf`): blocks LAN TCP 22 & 5900; always recommend `--pf-rollback-seconds 60` in an interactive terminal so loss of connectivity auto-reverts.
-4. **Optional local MDM** (`mdm-profiles` + `mdm/nanomdm-docker/README.md`) if the user wants zero TCC popups and quiet notifications.
+`--include-maintenance` selects all four of its modules; remove the declined ones with `--skip`. `--only a,b` ignores the `--include-*` flags.
 
-## Step 5 — Dry-Run, Apply, Verify
+Offer MDM only if the owner wants fewer privacy prompts and notifications (`mdm/nanomdm-docker/README.md`).
+
+Done when every opt-in module has a yes or a no.
+
+## 5. Apply and verify
+
+`<selection>` is the same `--only` / `--skip` / `--include-*` flags on all three commands:
 
 ```bash
-./macos-agent-server apply --dry-run --config config.json [agreed flags]
-./macos-agent-server apply --config config.json [agreed flags]
-./macos-agent-server check --json --config config.json [agreed flags]
+./macos-agent-server apply --dry-run --config config.json <selection>
+./macos-agent-server apply --config config.json <selection>
+./macos-agent-server check --json --config config.json <selection>
 ```
 
-## Step 6 — Reboot Recovery Drill & Final Report
+Leave `ssh` and `pf` for last, one at a time, following "SSH and PF lockdown" in `docs/SETUP-GUIDE.md`. Finish with one `check --json` whose selection covers everything applied.
 
-Recommend a controlled reboot drill while the user has physical access (`sudo reboot`, wait ~60–90s, reconnect via Tailscale SSH, re-run `inspect --readiness` and `check --json` with the applied flags) to prove 100% unattended recovery.
+Without passwordless `sudo`, `check` reports `pf.loaded_rules` as failed and omits `ssh.effective_config`. Have the owner run `check` in a terminal after `sudo -v`.
 
-End with a concise summary:
-- What manual Phase 0 prerequisites are done vs intentionally skipped (with trade-offs noted).
-- Modules applied vs skipped and `check --json` result.
-- Exact rollback command (`./macos-agent-server uninstall --restore --re-enable-spotlight --config config.json`).
+Done when `failed` is `0`, or you have explained each failure to the owner.
+
+## 6. Reboot drill and report
+
+Recommend the "Reboot drill" in `docs/SETUP-GUIDE.md` while someone can still reach the Mac. Recovery is unproven until it passes.
+
+Report:
+
+- manual settings done and declined, with the trade-off of each;
+- modules applied and skipped, the `check --json` result, and whether the drill ran;
+- the rollback command: `./macos-agent-server uninstall --restore --re-enable-spotlight --config config.json` (preview it with `--dry-run`).

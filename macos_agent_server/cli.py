@@ -11,6 +11,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import VERSION
+from .bootstrap import (
+    bootstrap_auto_login,
+    bootstrap_disable_filevault,
+    bootstrap_disable_screen_lock,
+    bootstrap_ethernet_first,
+    bootstrap_screen_sharing,
+    bootstrap_zshenv_homebrew,
+)
 from .config import load_config
 from .inspect import inspect_host
 from .mdm import (
@@ -61,6 +69,18 @@ def _run_cli(argv: list[str] | None = None) -> int:
     p_preview.add_argument("--config", help="Path to JSON config file")
     p_preview.add_argument("--only", choices=("tidy", "reaper"), help="Preview only tidy or reaper")
     p_preview.add_argument("--level", choices=("routine", "pressure", "critical"), default="routine", help="Disk pressure tier to preview for tidy")
+
+    p_boot = sub.add_parser(
+        "bootstrap",
+        help="One-time unattended-boot prep (explicit opt-in flags: ~/.zshenv, Screen Sharing, Ethernet order, TTY FileVault/AutoLogin/ScreenLock)",
+    )
+    p_boot.add_argument("--zshenv-homebrew", action="store_true", help="Add reversible /opt/homebrew/bin PATH block to ~/.zshenv")
+    p_boot.add_argument("--screen-sharing", action="store_true", help="Enable Apple Screen Sharing; disable ARD and legacy 8-char DES VNC (sudo)")
+    p_boot.add_argument("--ethernet-first", action="store_true", help="Move enabled Ethernet ahead of Wi-Fi in network service order (sudo)")
+    p_boot.add_argument("--disable-screen-lock", action="store_true", help="Disable screen lock on wake/screensaver via sysadminctl (interactive TTY)")
+    p_boot.add_argument("--auto-login", action="store_true", help="Enable macOS Automatic Login for current user via sysadminctl (sudo + interactive TTY, requires FileVault off)")
+    p_boot.add_argument("--disable-filevault", action="store_true", help="Disable FileVault via fdesetup disable (sudo + interactive TTY)")
+    p_boot.add_argument("--dry-run", action="store_true", help="Print actions and trade-offs without modifying the system")
 
     p_apply = sub.add_parser("apply", help="Apply selected modules (default: non-destructive system baseline only)")
     p_apply.add_argument("--config", help="Path to JSON config file (overrides defaults)")
@@ -184,6 +204,35 @@ def _run_cli(argv: list[str] | None = None) -> int:
             print(f"  What: {m.summary}")
             print(f"  Why:  {m.why}\n")
         print("Full per-setting rationale and rollback guide: docs/RATIONALE.md")
+        return 0
+
+    if args.command == "bootstrap":
+        actions = [
+            (args.zshenv_homebrew, "zshenv-homebrew", lambda: bootstrap_zshenv_homebrew(dry_run=args.dry_run)),
+            (args.screen_sharing, "screen-sharing", lambda: bootstrap_screen_sharing(dry_run=args.dry_run)),
+            (args.ethernet_first, "ethernet-first", lambda: bootstrap_ethernet_first(dry_run=args.dry_run)),
+            (args.disable_filevault, "disable-filevault", lambda: bootstrap_disable_filevault(dry_run=args.dry_run)),
+            (args.auto_login, "auto-login", lambda: bootstrap_auto_login(dry_run=args.dry_run)),
+            (args.disable_screen_lock, "disable-screen-lock", lambda: bootstrap_disable_screen_lock(dry_run=args.dry_run)),
+        ]
+        chosen = [(label, fn) for enabled, label, fn in actions if enabled]
+        if not chosen:
+            raise ValueError(
+                "No bootstrap flags specified. Pass one or more explicit flags "
+                "(--zshenv-homebrew, --screen-sharing, --ethernet-first, --disable-screen-lock, --auto-login, --disable-filevault)."
+            )
+        if not args.dry_run:
+            if sys.platform != "darwin":
+                raise RuntimeError("bootstrap without --dry-run must run on macOS.")
+            if os.geteuid() == 0:
+                raise RuntimeError(
+                    "Do not run macos-agent-server with sudo. Run as your normal user; sudo is invoked only for root actions."
+                )
+        for label, fn in chosen:
+            print(f"==> [bootstrap:{label}]")
+            detail = fn()
+            print(f"  {detail}")
+        print("Done." if not args.dry_run else "Dry-run complete (no changes made).")
         return 0
 
     cfg = load_config(getattr(args, "config", None))

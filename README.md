@@ -18,7 +18,7 @@
   <a href="#unattended-boot-prerequisites">Boot Checklist</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#modules">Modules</a> ·
-  <a href="docs/SETUP-GUIDE.md">A-to-Z Guide</a> ·
+  <a href="docs/SETUP-GUIDE.md">Setup Guide</a> ·
   <a href="docs/RATIONALE.md">Why Every Tweak</a> ·
   <a href="#uninstall--restore">Uninstall</a>
 </p>
@@ -74,34 +74,37 @@ Summary: 0 failed check(s).
 
 ## Install With Your AI Agent
 
-This repo ships [`AGENTS.md`](AGENTS.md), a reusable Agent Skill ([`skills/macos-agent-server-setup/SKILL.md`](skills/macos-agent-server-setup/SKILL.md)), the full [`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md), and machine-readable `inspect --json` (including a structured `readiness` checklist), `init-config`, `preview`, and `check --json` commands. Your coding agent (Claude Code, Codex, Gemini CLI, OpenCode, Aider, Cursor, Copilot) can walk you **from A to Z** — either locally on the Mac mini or remotely over SSH.
+Any coding agent that can run shell commands (Claude Code, Codex, Gemini CLI, OpenCode, Aider, Cursor, Copilot) can do the setup, on the Mac itself or over SSH. The Mac needs the Xcode Command Line Tools (`xcode-select --install`).
 
-Paste this into your agent (requires Xcode Command Line Tools — `git` and `/usr/bin/python3`):
+Paste this into your agent:
 
 ```text
-Clone https://github.com/falistos/macos-agent-server, read AGENTS.md and
-skills/macos-agent-server-setup/SKILL.md, and run inspect --json on my Mac mini.
-Walk me step by step through any manual unattended-boot prerequisites (FileVault,
-Auto-Login, Screen Lock, SSH, Screen Sharing, Tailscale root daemon + key expiry,
-~/.zshenv) with their security trade-offs first, then propose a tailored config.json,
-run preview and apply --dry-run, ask before enabling any opt-in module, apply, and
-verify with check --json.
+Set up my Mac as an always-on headless server for AI agents.
+Target: this Mac (or: ssh <user>@<host>)
+
+Clone https://github.com/falistos/macos-agent-server on the target Mac, then read
+and follow skills/macos-agent-server-setup/SKILL.md. Start with the read-only audit.
+Explain each security trade-off and get my approval before you change anything.
 ```
+
+The agent audits the Mac, walks you through the settings only you can change, previews what each module would do, and asks before enabling anything opt-in.
 
 ---
 
 ## Unattended Boot Prerequisites
 
-Some settings that make a Mac recover **100% unattended after a power cut** cannot (or should not) be scripted because Apple protects them behind System Settings and they carry real security trade-offs. `./macos-agent-server inspect --readiness` audits all of them read-only and prints exact actions; full instructions live in **[`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md)**.
+To recover from a power cut on its own, a Mac needs a few boot-time settings. Each one has a security cost, so you decide. `./macos-agent-server inspect --readiness` audits them read-only, `./macos-agent-server bootstrap` automates six of them via explicit opt-in flags (including over `ssh -t`), and the **[Setup Guide](docs/SETUP-GUIDE.md)** covers the remaining Apple/OAuth-only steps.
 
-| Setting | Why it matters for 24/7 headless | Security implication |
+| Setting | Why it matters | What it costs |
 | --- | --- | --- |
-| **FileVault** | When ON, power-loss reboots pause at pre-boot unlock | Turning OFF leaves the internal SSD unencrypted at rest — dedicated physically secured hosts only (or use macOS 26+ Apple Silicon pre-boot SSH unlock) |
-| **Auto-Login & Screen Lock** | Opens `gui/<uid>` on boot so user LaunchAgents (`tidy`, `reaper`, `tmux`, `bloat`), OrbStack & Computer Use auto-start | Console unlocks automatically on boot — pair with physical security + `pf`/`ssh` lockdown |
-| **SSH & Screen Sharing** | Primary shell + GUI fallback when a macOS consent prompt blocks | Keep **ARD** and **legacy 8-char DES VNC** OFF; lock LAN ports 22/5900 down with opt-in `ssh` + `pf` |
-| **Tailscale boot daemon** | Root `tailscaled` LaunchDaemon (or Standalone SysExt) connects **before login**; disable Key Expiry so the server doesn't vanish after 180 days | Access relies on Tailscale ACLs; never restart `tailscaled` remotely without a rescue path |
-| **Ethernet & `~/.zshenv`** | Wired stability + `/opt/homebrew/bin` in `~/.zshenv` so non-interactive SSH finds `brew`, `tmux`, and AI CLIs | Minimal; avoids silent remote `command not found` failures |
-| **Gatekeeper & Display** | Approve Login Items (OrbStack) once to avoid `com.apple.quarantine` stalls; confirm an active/virtual display for GUI automation | Only clear quarantine on verified signed apps or Homebrew CLI casks |
+| **FileVault off** | With it on, every reboot waits for a password (macOS 26+ accepts it over SSH) | Anyone who takes the Mac can read its disk |
+| **Automatic Login on, Screen Lock off** | User LaunchAgents, OrbStack, and GUI automation start only after login | Anyone at the console gets an unlocked desktop |
+| **SSH and Screen Sharing on** | A shell, plus a GUI for prompts that need a click | Ports 22 and 5900 are open on the LAN until you enable `ssh` and `pf` |
+| **Tailscale as a boot daemon, key expiry off** | Connects before login and stays connected past 180 days | Access depends on your Tailscale ACLs |
+| **Ethernet, Homebrew in `~/.zshenv`** | A stable link, and remote commands that find `brew` and `tmux` | None |
+| **Login items approved once, a working display** | Avoids Gatekeeper and GUI automation stalls after a reboot | None, if you verify each app first |
+
+**On a laptop or in a shared office, keep FileVault on and Automatic Login off.**
 
 ---
 

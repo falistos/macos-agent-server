@@ -14,7 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from macos_agent_server import config, inspect as host_inspect, mdm, modules, plists  # noqa: E402
+from macos_agent_server import bootstrap, config, inspect as host_inspect, mdm, modules, plists  # noqa: E402
 
 CLI_PATH = REPO_ROOT / "macos-agent-server"
 
@@ -776,11 +776,66 @@ class TestCLISubprocess(unittest.TestCase):
             ["explain", "tmux"],
             ["preview", "--config", str(REPO_ROOT / "config.example.json")],
             ["preview", "--only", "tidy", "--level", "pressure", "--config", str(REPO_ROOT / "config.example.json")],
+            [
+                "bootstrap", "--dry-run", "--zshenv-homebrew", "--screen-sharing",
+                "--ethernet-first", "--disable-screen-lock", "--auto-login", "--disable-filevault",
+            ],
             ["apply", "--dry-run", "--include-maintenance", "--include-pf", "--include-ssh", "--include-tmux", "--config", str(REPO_ROOT / "config.example.json")],
             ["uninstall", "--dry-run", "--restore", "--re-enable-spotlight"],
         ):
             res = subprocess.run([sys.executable, str(CLI_PATH), *args], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"failed {args}: {res.stderr}")
+
+    def test_bootstrap_requires_explicit_flags_and_helpers_work(self):
+        no_flags = subprocess.run([sys.executable, str(CLI_PATH), "bootstrap"], capture_output=True, text=True)
+        self.assertNotEqual(no_flags.returncode, 0)
+        self.assertIn("no bootstrap flags", no_flags.stderr.lower())
+
+        # zshenv add + idempotency + clean removal preserving existing lines
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            zshenv = home / ".zshenv"
+            zshenv.write_text("export FOO=bar\n", encoding="utf-8")
+            msg1 = bootstrap.bootstrap_zshenv_homebrew(home, has_homebrew=True)
+            self.assertIn("added", msg1)
+            self.assertIn("/opt/homebrew/bin", zshenv.read_text(encoding="utf-8"))
+            self.assertIn("export FOO=bar", zshenv.read_text(encoding="utf-8"))
+            msg2 = bootstrap.bootstrap_zshenv_homebrew(home, has_homebrew=True)
+            self.assertIn("already configured", msg2)
+            self.assertTrue(bootstrap.remove_zshenv_homebrew_block(home))
+            cleaned = zshenv.read_text(encoding="utf-8")
+            self.assertEqual(cleaned, "export FOO=bar\n")
+            self.assertFalse(bootstrap.remove_zshenv_homebrew_block(home))
+
+        # Ethernet-first network service ordering
+        wifi_first = (
+            "An asterisk (*) denotes that a network service is disabled.\n"
+            "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en1)\n\n"
+            "(2) Thunderbolt Bridge\n(Hardware Port: Thunderbolt Bridge, Device: bridge0)\n\n"
+            "(3) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n\n"
+            "(*) Tailscale\n(Hardware Port: io.tailscale.ipn.macsys, Device: )\n"
+        )
+        ordered, changed = bootstrap.compute_ethernet_first_order(wifi_first)
+        self.assertTrue(changed)
+        self.assertEqual(ordered, ["Ethernet", "Wi-Fi", "Thunderbolt Bridge", "Tailscale"])
+
+        eth_already_first = (
+            "(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n\n"
+            "(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en1)\n"
+        )
+        _, changed_noop = bootstrap.compute_ethernet_first_order(eth_already_first)
+        self.assertFalse(changed_noop)
+
+        # Interactive bootstrap commands refuse non-TTY when not dry-run
+        if sys.platform == "darwin":
+            non_tty = subprocess.run(
+                [sys.executable, str(CLI_PATH), "bootstrap", "--disable-screen-lock"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(non_tty.returncode, 0)
+            self.assertIn("interactive terminal", non_tty.stderr.lower())
 
     def test_invalid_config_exits_cleanly_without_traceback(self):
         with tempfile.TemporaryDirectory() as tmp:
