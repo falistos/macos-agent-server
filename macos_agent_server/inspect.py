@@ -701,6 +701,20 @@ def build_readiness_checklist(
     return items
 
 
+def is_valid_rescue_lan_ip(ip: str) -> bool:
+    """Return True if an SSH client IP is a routable non-Tailscale/non-link-local LAN rescue candidate."""
+    low_ip = ip.lower()
+    return bool(
+        ip
+        and not ip.startswith("100.")
+        and not ip.startswith("127.")
+        and low_ip != "::1"
+        and not low_ip.startswith("fe80:")
+        and not low_ip.startswith("fd7a:115c:a1e0:")
+        and "%" not in ip
+    )
+
+
 def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     """Collect a read-only snapshot of the current Mac for human or AI-agent setup."""
     home = Path.home()
@@ -732,71 +746,13 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     zshenv_has_brew = zshenv.is_file() and "/opt/homebrew/bin" in zshenv.read_text(errors="ignore")
 
     low_gb, alert_gb = recommended_disk_thresholds(hw["disk_total_gb"])
-    warnings: list[str] = []
-    if hw["has_battery"]:
-        warnings.append("Internal battery detected (laptop): consider skipping `power` or keeping display sleep.")
-    if boot["filevault_on"] is True:
-        warnings.append(
-            "FileVault is ON: unattended power-loss reboots stop at the pre-boot unlock screen "
-            "(macOS 26+ Apple Silicon supports password-based SSH pre-boot unlock; keep FileVault on if physical security matters)."
-        )
-    if sys.platform == "darwin" and not boot["auto_login_user"]:
-        warnings.append("Automatic login is not set: user LaunchAgents (including tidy/reaper/tmux) will not start after reboot until someone logs in.")
-    if boot["screen_lock_on"] is True:
-        warnings.append("Screen lock is enabled: disable screen lock on wake/screensaver if running unattended GUI/Computer Use on a physically secured server.")
-    if sys.platform == "darwin" and not boot["gui_session_available"]:
-        warnings.append("No active gui/<uid> session detected: user LaunchAgent modules (bloat, tidy, reaper, tmux) cannot bootstrap over pure SSH without a logged-in console session.")
-    if remote_access["ssh_enabled"] is False:
-        warnings.append("Remote Login (SSH) is OFF: enable it in System Settings -> General -> Sharing -> Remote Login.")
-    if remote_access["screen_sharing_enabled"] is False:
-        warnings.append("Apple Screen Sharing is OFF: enable it in System Settings -> General -> Sharing -> Screen Sharing as a GUI fallback.")
-    if not tailscale["active"]:
-        warnings.append("Tailscale is not active: do NOT enable `pf` without setting and verifying `pf.rescue_lan_ip`.")
-    else:
-        if tailscale.get("boot_daemon") == "user-app":
-            warnings.append("Tailscale is running only as a user-session app: switch to root `tailscaled` (Homebrew LaunchDaemon) or Standalone SysExt so VPN connects before console login.")
-        if tailscale["key_expiry"]:
-            warnings.append(f"Tailscale key expiry is enabled ({tailscale['key_expiry']}): disable key expiry in Tailscale admin console for an unattended server.")
-    if primary_network.get("type") == "Wi-Fi":
-        warnings.append(f"Primary default route uses Wi-Fi ({primary_network.get('interface')}): wired Ethernet is strongly recommended for a 24/7 headless server.")
-    if apfs_snapshots and apfs_snapshots > 0:
-        warnings.append(f"{apfs_snapshots} local APFS Time Machine snapshot(s) present: snapshots can hold disk space after file deletion (inspect with `tmutil listlocalsnapshots /`).")
-    if sys.platform == "darwin" and not displays:
-        warnings.append(
-            "No active display reported by SPDisplaysDataType: on older macOS/Intel Macs or after a cold boot without Screen Sharing, "
-            "GUI automation/Computer Use may fall back to low resolution unless a virtual display (native Screen Sharing / BetterDisplay) or HDMI dummy plug is active."
-        )
-    if remote_mgmt["legacy_vnc_enabled"]:
-        warnings.append("Legacy VNC (8-char DES password) is enabled in com.apple.RemoteManagement: disable it and use native Apple Screen Sharing (SRP).")
-    if remote_mgmt["ard_active"]:
-        warnings.append("Apple Remote Desktop (ARDAgent) is active: ARD overrides Screen Sharing ACLs and can reject valid logins if privileges are misconfigured.")
-    if orbstack["installed"] and orbstack["app_quarantined"]:
-        warnings.append(
-            "/Applications/OrbStack.app carries an unapproved com.apple.quarantine attribute: "
-            "it may block on a first-launch Gatekeeper prompt after an unattended reboot (see docs/SETUP-GUIDE.md)."
-        )
-    if docker["installed"] and docker["is_local"] is False:
-        shown_ctx = "<redacted-context>" if redact else docker["context"]
-        warnings.append(f"Active Docker context ({shown_ctx}) is remote: keep `tidy.docker_builder_prune=false`.")
-    if has_homebrew and not zshenv_has_brew:
-        warnings.append("Homebrew is installed but `/opt/homebrew/bin` was not found in `~/.zshenv` (non-interactive SSH commands may miss Homebrew tools).")
-
     recommended = copy.deepcopy(DEFAULT_CONFIG)
     recommended["tidy"]["low_gb"] = low_gb
     recommended["tidy"]["alert_gb"] = alert_gb
     recommended["tidy"]["checkout_roots"] = checkout_roots
     recommended["tidy"]["worktree_roots"] = worktree_roots
     recommended["pf"]["interfaces"] = lan_interfaces
-    low_ip = ssh_client_ip.lower()
-    if (
-        ssh_client_ip
-        and not ssh_client_ip.startswith("100.")
-        and not ssh_client_ip.startswith("127.")
-        and low_ip != "::1"
-        and not low_ip.startswith("fe80:")
-        and not low_ip.startswith("fd7a:115c:a1e0:")
-        and "%" not in ssh_client_ip
-    ):
+    if is_valid_rescue_lan_ip(ssh_client_ip):
         recommended["pf"]["rescue_lan_ip"] = ssh_client_ip
     recommended["mdm"]["apps"] = mdm_apps
 
@@ -837,6 +793,22 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
         "mdm": mdm_status,
     }
     readiness = build_readiness_checklist(hw, boot, detected, has_homebrew=has_homebrew)
+
+    warnings: list[str] = []
+    if hw["has_battery"]:
+        warnings.append("Internal battery detected (laptop): consider skipping `power` or keeping display sleep.")
+    for item in readiness:
+        if item["status"] == "warn":
+            action = item.get("action")
+            warnings.append(f"{item['summary']} — {action}" if action else item["summary"])
+    if apfs_snapshots and apfs_snapshots > 0:
+        warnings.append(
+            f"{apfs_snapshots} local APFS Time Machine snapshot(s) present: "
+            "snapshots can hold disk space after file deletion (inspect with `tmutil listlocalsnapshots /`)."
+        )
+    if docker["installed"] and docker["is_local"] is False:
+        shown_ctx = "<redacted-context>" if redact else docker["context"]
+        warnings.append(f"Active Docker context ({shown_ctx}) is remote: keep `tidy.docker_builder_prune=false`.")
 
     return {
         "hardware": hw,

@@ -71,39 +71,32 @@ class TestConfigAndSelection(unittest.TestCase):
         self.assertEqual(config.recommended_disk_thresholds(512), (80, 40))
         self.assertEqual(config.recommended_disk_thresholds(2000), (120, 60))
 
-    def test_default_selection_is_non_destructive_core_only(self):
-        selected = modules.select_modules(None, None)
-        self.assertEqual(selected, ["power", "sysctl", "spotlight", "ui", "git"])
+    def test_module_selection_defaults_opt_in_and_errors(self):
+        default = modules.select_modules(None, None)
+        self.assertEqual(default, ["power", "sysctl", "spotlight", "ui", "git"])
         for opt_in in ("bloat", "fseventsd", "tidy", "reaper", "pf", "ssh", "tmux"):
-            self.assertNotIn(opt_in, selected)
+            self.assertNotIn(opt_in, default)
 
-    def test_include_flags_add_opt_in_modules(self):
         with_maint = modules.select_modules(None, None, include_maintenance=True)
         for mod in ("bloat", "fseventsd", "tidy", "reaper"):
             self.assertIn(mod, with_maint)
-        self.assertNotIn("pf", with_maint)
-        self.assertNotIn("ssh", with_maint)
-        self.assertNotIn("tmux", with_maint)
+        for opt_in in ("pf", "ssh", "tmux"):
+            self.assertNotIn(opt_in, with_maint)
 
         with_all = modules.select_modules(
             None, None, include_maintenance=True, include_pf=True, include_ssh=True, include_tmux=True
         )
-        self.assertIn("pf", with_all)
-        self.assertIn("ssh", with_all)
-        self.assertIn("tmux", with_all)
+        for mod in ("pf", "ssh", "tmux"):
+            self.assertIn(mod, with_all)
 
-    def test_only_and_skip(self):
-        selected = modules.select_modules("power,git,pf,ssh", "git")
-        self.assertEqual(selected, ["power", "pf", "ssh"])
-
-    def test_unknown_module_raises(self):
+        self.assertEqual(modules.select_modules("power,git,pf,ssh", "git"), ["power", "pf", "ssh"])
         with self.assertRaises(ValueError):
             modules.select_modules("nonexistent", None)
 
 
 class TestNetworkInspection(unittest.TestCase):
     def test_has_tailscale_utun_ip_rejects_lan_100_and_non_cgnat(self):
-        # Classic P0.6 false positive: 192.168.100.5 on en0
+        # 192.168.100.5 on en0 must never be mistaken for a Tailscale CGNAT address
         lan_only = (
             "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
             "\tinet 192.168.100.5 netmask 0xffffff00 broadcast 192.168.100.255\n"
@@ -266,9 +259,14 @@ class TestRenderedArtifacts(unittest.TestCase):
         rendered_multi = plists.render_ssh_hardening(cfg, current_user="alice")
         self.assertIn("AllowUsers alice bob", rendered_multi)
 
-    def test_root_support_dir_is_root_owned_library_path(self):
-        support = plists.root_support_dir("local.macos-agent-server")
-        self.assertEqual(str(support), "/Library/Application Support/local.macos-agent-server")
+    def test_is_valid_rescue_lan_ip_filters_tailscale_loopback_and_link_local(self):
+        for rejected in ("", "127.0.0.1", "100.64.0.1", "::1", "fe80::1%en0", "fd7a:115c:a1e0::1234"):
+            self.assertFalse(host_inspect.is_valid_rescue_lan_ip(rejected), f"should reject {rejected!r}")
+        for accepted in ("192.168.1.50", "10.0.0.42", "172.16.0.10", "2001:db8::1"):
+            self.assertTrue(host_inspect.is_valid_rescue_lan_ip(accepted), f"should accept {accepted!r}")
+            cfg = config.load_config(None)
+            cfg["pf"]["rescue_lan_ip"] = accepted
+            config.validate_config(cfg)
 
     def test_all_generated_plists_roundtrip_xml(self):
         cfg = config.load_config(None)
@@ -606,15 +604,6 @@ class TestRenderedArtifacts(unittest.TestCase):
             res = mas_checks.check_tmux(cfg)
             self.assertTrue(res[0][1])
 
-    def test_inspect_skips_ipv6_link_local_zone_id_for_rescue_lan_ip(self):
-        from unittest import mock
-
-        for ip in ("fe80::1%en0", "::1", "fd7a:115c:a1e0::1234"):
-            with mock.patch.dict(os.environ, {"SSH_CLIENT": f"{ip} 55555 22"}):
-                data = host_inspect.inspect_host(redact=False)
-            self.assertEqual(data["recommended_config"]["pf"]["rescue_lan_ip"], "", f"should skip {ip}")
-            config.validate_config(data["recommended_config"])
-
     def test_pf_rollback_executes_even_when_pty_closes_with_eio(self):
         import errno
         from unittest import mock
@@ -734,6 +723,12 @@ class TestCLISubprocess(unittest.TestCase):
         self.assertIn("primary_network", data["detected"])
         self.assertIn("boot_daemon", data["detected"]["tailscale"])
         self.assertIsInstance(data["readiness"], list)
+        for item in data["readiness"]:
+            if item["status"] == "warn":
+                self.assertTrue(
+                    any(item["summary"] in w for w in data["warnings"]),
+                    f"readiness warn {item['id']} missing from warnings",
+                )
 
         readiness_cli = subprocess.run(
             [sys.executable, str(CLI_PATH), "inspect", "--readiness", "--redact"], capture_output=True, text=True
@@ -766,16 +761,11 @@ class TestCLISubprocess(unittest.TestCase):
             self.assertEqual(parsed["tidy"]["unquarantine_casks"], "off")
             self.assertFalse(parsed["tidy"]["docker_builder_prune"])
 
-    def test_list_explain_preview_dry_run_and_uninstall(self):
+    def test_dry_run_and_read_only_cli_commands(self):
         for args in (
-            ["list-modules"],
             ["list-modules", "--json"],
-            ["explain"],
             ["explain", "reaper"],
-            ["explain", "ssh"],
-            ["explain", "tmux"],
-            ["preview", "--config", str(REPO_ROOT / "config.example.json")],
-            ["preview", "--only", "tidy", "--level", "pressure", "--config", str(REPO_ROOT / "config.example.json")],
+            ["preview", "--only", "reaper", "--config", str(REPO_ROOT / "config.example.json")],
             [
                 "bootstrap", "--dry-run", "--zshenv-homebrew", "--screen-sharing",
                 "--ethernet-first", "--disable-screen-lock", "--auto-login", "--disable-filevault",

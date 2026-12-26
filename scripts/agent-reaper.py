@@ -74,6 +74,10 @@ PROTECTED_CMD_FRAGMENTS = (
     "opencode serve",
     " serve",
 )
+
+
+def is_protected_command(command: str) -> bool:
+    return any(frag in command for frag in PROTECTED_CMD_FRAGMENTS)
 PROTECTED_ANCESTORS = {
     "vscode-server", "cursor-server", "conductor", "superset", "crystal",
     "zed-remote-server", "t3code", "t3-code", "t3-service", "t3 code",
@@ -458,7 +462,7 @@ def main() -> None:
     for pid, (ppid, tty, command, cpu_sec, lstart) in procs.items():
         if not is_agent(command) or pid == os.getpid():
             continue
-        if any(frag in command for frag in PROTECTED_CMD_FRAGMENTS):
+        if is_protected_command(command):
             continue
         chain = [procs[a][2] for a in ancestors(pid, procs) if a in procs]
         if is_protected_chain(chain) or any(is_agent(c) for c in chain):

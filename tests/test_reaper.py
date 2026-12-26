@@ -79,11 +79,10 @@ class TestAgentReaper(unittest.TestCase):
             "/opt/homebrew/bin/codex mcp-server",
             "/opt/homebrew/bin/opencode serve --port 4096",
         ):
-            self.assertTrue(any(frag in cmd for frag in reaper.PROTECTED_CMD_FRAGMENTS), cmd)
+            self.assertTrue(reaper.is_protected_command(cmd), cmd)
+        self.assertFalse(reaper.is_protected_command("/opt/homebrew/bin/codex"))
 
     def test_combined_last_activity_never_downgrades_live_terminal(self):
-        # Regression test for P0.3: a stale native log (e.g. old ~/.codex/sessions file)
-        # must NEVER override a fresh TTY or growing CPU timestamp.
         old_log = 1000.0
         fresh_tty = 9999.0
         self.assertEqual(reaper.combined_last_activity(old_log, fresh_tty), fresh_tty)
@@ -93,9 +92,16 @@ class TestAgentReaper(unittest.TestCase):
         self.assertIsNone(reaper.combined_last_activity(None, None))
 
     def test_protected_ancestors_and_active_children(self):
-        self.assertTrue(reaper.is_protected_chain(["/usr/bin/vscode-server --start"]))
-        self.assertTrue(reaper.is_protected_chain(["/Applications/Conductor.app/Contents/MacOS/conductor"]))
-        self.assertTrue(reaper.is_protected_chain(["/opt/homebrew/bin/t3code --serve"]))
+        for protected in (
+            ["/usr/bin/vscode-server --start"],
+            ["/Applications/Conductor.app/Contents/MacOS/conductor"],
+            ["/opt/homebrew/bin/t3code --serve"],
+            ["/Applications/T3 Code.app/Contents/MacOS/T3 Code"],
+            ["/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"],
+            ["/opt/homebrew/bin/t3 serve --port 3773"],
+            ["node /opt/homebrew/bin/t3 serve"],
+        ):
+            self.assertTrue(reaper.is_protected_chain(protected), f"should protect {protected}")
         self.assertFalse(reaper.is_protected_chain(["/bin/zsh", "tmux"]))
 
         procs = {
@@ -153,13 +159,6 @@ class TestAgentReaper(unittest.TestCase):
             self.assertTrue(reaper.stop(999999))
         with mock.patch.object(reaper.os, "kill", side_effect=PermissionError):
             self.assertFalse(reaper.stop(999999))
-
-    def test_protected_ancestors_t3_code_app_and_t3_serve(self):
-        self.assertTrue(reaper.is_protected_chain(["/Applications/T3 Code.app/Contents/MacOS/T3 Code"]))
-        self.assertTrue(reaper.is_protected_chain(["/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"]))
-        self.assertTrue(reaper.is_protected_chain(["/opt/homebrew/bin/t3 serve --port 3773"]))
-        self.assertTrue(reaper.is_protected_chain(["node /opt/homebrew/bin/t3 serve"]))
-        self.assertFalse(reaper.is_protected_chain(["/bin/zsh"]))
 
     def test_stop_rechecks_lstart_before_sigterm(self):
         with mock.patch.object(reaper, "current_process_lstart", return_value="Sat Dec 26 12:00:00 2026"), mock.patch.object(
