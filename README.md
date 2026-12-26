@@ -15,10 +15,11 @@
 
 <p>
   <a href="#install-with-your-ai-agent">AI-Agent Setup</a> ·
+  <a href="#unattended-boot-prerequisites">Boot Checklist</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#modules">Modules</a> ·
+  <a href="docs/SETUP-GUIDE.md">A-to-Z Guide</a> ·
   <a href="docs/RATIONALE.md">Why Every Tweak</a> ·
-  <a href="#optional-mdm-pppc--quiet-notifications">MDM</a> ·
   <a href="#uninstall--restore">Uninstall</a>
 </p>
 
@@ -48,13 +49,14 @@ Out of the box, macOS behaves like a consumer laptop, not a 24/7 headless server
 ```text
 $ ./macos-agent-server inspect
 Host:             macOS 27.2.1 (arm64) | RAM: 24.0 GB | Disk: 214.5/460.4 GB free | Battery: no
-Boot readiness:   FileVault=off | AutoLogin=agent | GUI session=yes | sudo -n=yes
+Boot readiness:   FileVault=off | AutoLogin=agent | ScreenLock=off | GUI session=yes | sudo -n=yes
+Remote access:    SSH=on (keys=2) | Screen Sharing=on | Tailscale=active (daemon=tailscaled, key_expiry=off)
+Network & MDM:    Primary=en0 (Ethernet) | LAN=en0, en1 | MDM=enrolled
 AI CLIs:          claude, codex, opencode
 Tooling:          brew, uv, npm, bun, go, cargo, docker, orbctl | tmux=yes | OrbStack=4096MiB/8cpu
 Checkouts:        /Users/agent/workspace, /Users/agent/Projects
 Worktrees:        /Users/agent/.t3/worktrees
-Network & MDM:    LAN=en0, en1 | Tailscale=active (key_expiry=off) | MDM=enrolled
-System details:   launchd maxfiles=65536/unlimited | APFS snapshots=0 | Displays=1 | SSH keys=2
+System details:   launchd maxfiles=65536/unlimited | APFS snapshots=0 | Displays=1 | ~/.zshenv brew=yes
 Suggested tidy:   low_gb=75, alert_gb=35
 
 $ ./macos-agent-server check --config config.json
@@ -72,17 +74,34 @@ Summary: 0 failed check(s).
 
 ## Install With Your AI Agent
 
-This repo ships [`AGENTS.md`](AGENTS.md) and machine-readable `inspect --json`, `init-config`, `preview`, and `check --json` commands so your coding agent (Claude Code, Codex, Gemini CLI, OpenCode, Aider, Cursor, Copilot) can inspect your Mac, generate a tailored `config.json`, preview cleanup targets, ask before enabling opt-in modules, apply, and verify.
+This repo ships [`AGENTS.md`](AGENTS.md), a reusable Agent Skill ([`skills/macos-agent-server-setup/SKILL.md`](skills/macos-agent-server-setup/SKILL.md)), the full [`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md), and machine-readable `inspect --json` (including a structured `readiness` checklist), `init-config`, `preview`, and `check --json` commands. Your coding agent (Claude Code, Codex, Gemini CLI, OpenCode, Aider, Cursor, Copilot) can walk you **from A to Z** — either locally on the Mac mini or remotely over SSH.
 
-Paste this into your agent on the target Mac (requires Xcode Command Line Tools — `git` and `/usr/bin/python3`):
+Paste this into your agent (requires Xcode Command Line Tools — `git` and `/usr/bin/python3`):
 
 ```text
-Clone https://github.com/falistos/macos-agent-server, read AGENTS.md, run inspect --json,
-and propose a tailored config.json. Show me any warnings (FileVault, AutoLogin, Tailscale,
-battery, APFS snapshots), ask me explicitly before enabling any opt-in module (bloat,
-fseventsd, tidy, reaper, tmux, pf, ssh), run preview and apply --dry-run first, then apply and
+Clone https://github.com/falistos/macos-agent-server, read AGENTS.md and
+skills/macos-agent-server-setup/SKILL.md, and run inspect --json on my Mac mini.
+Walk me step by step through any manual unattended-boot prerequisites (FileVault,
+Auto-Login, Screen Lock, SSH, Screen Sharing, Tailscale root daemon + key expiry,
+~/.zshenv) with their security trade-offs first, then propose a tailored config.json,
+run preview and apply --dry-run, ask before enabling any opt-in module, apply, and
 verify with check --json.
 ```
+
+---
+
+## Unattended Boot Prerequisites
+
+Some settings that make a Mac recover **100% unattended after a power cut** cannot (or should not) be scripted because Apple protects them behind System Settings and they carry real security trade-offs. `./macos-agent-server inspect --readiness` audits all of them read-only and prints exact actions; full instructions live in **[`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md)**.
+
+| Setting | Why it matters for 24/7 headless | Security implication |
+| --- | --- | --- |
+| **FileVault** | When ON, power-loss reboots pause at pre-boot unlock | Turning OFF leaves the internal SSD unencrypted at rest — dedicated physically secured hosts only (or use macOS 26+ Apple Silicon pre-boot SSH unlock) |
+| **Auto-Login & Screen Lock** | Opens `gui/<uid>` on boot so user LaunchAgents (`tidy`, `reaper`, `tmux`, `bloat`), OrbStack & Computer Use auto-start | Console unlocks automatically on boot — pair with physical security + `pf`/`ssh` lockdown |
+| **SSH & Screen Sharing** | Primary shell + GUI fallback when a macOS consent prompt blocks | Keep **ARD** and **legacy 8-char DES VNC** OFF; lock LAN ports 22/5900 down with opt-in `ssh` + `pf` |
+| **Tailscale boot daemon** | Root `tailscaled` LaunchDaemon (or Standalone SysExt) connects **before login**; disable Key Expiry so the server doesn't vanish after 180 days | Access relies on Tailscale ACLs; never restart `tailscaled` remotely without a rescue path |
+| **Ethernet & `~/.zshenv`** | Wired stability + `/opt/homebrew/bin` in `~/.zshenv` so non-interactive SSH finds `brew`, `tmux`, and AI CLIs | Minimal; avoids silent remote `command not found` failures |
+| **Gatekeeper & Display** | Approve Login Items (OrbStack) once to avoid `com.apple.quarantine` stalls; confirm an active/virtual display for GUI automation | Only clear quarantine on verified signed apps or Homebrew CLI casks |
 
 ---
 

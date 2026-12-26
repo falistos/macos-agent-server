@@ -203,11 +203,13 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 
 ## <a id="inspect"></a>14. Host Readiness Diagnostics (`inspect`)
 
-`./macos-agent-server inspect [--json] [--redact]` checks read-only items that commonly break unattended Mac servers:
-- **FileVault & `autoLoginUser`:** flags whether power-loss reboots will pause at pre-boot unlock or whether user LaunchAgents won't start until login.
-- **Tailscale:** checks `tailscale status --json` (and `KeyExpiry` so the host doesn't silently expire after 180 days), with a strict RFC 6598 (`100.64.0.0/10` on `utun*`) + running Tailscale daemon fallback.
+`./macos-agent-server inspect [--readiness] [--json] [--redact]` checks read-only items that commonly break unattended Mac servers and outputs a structured `readiness` checklist with security trade-offs and exact remediation steps (see [`docs/SETUP-GUIDE.md`](SETUP-GUIDE.md) for the complete A-to-Z walkthrough):
+- **FileVault, `autoLoginUser` & Screen Lock:** flags whether power-loss reboots will pause at pre-boot unlock, whether user LaunchAgents won't start until login, or whether `sysadminctl -screenLock status` is still active.
+- **Remote Login (SSH) & Screen Sharing:** checks `launchctl print system/com.openssh.sshd` and `system/com.apple.screensharing` (without requiring `sudo`) alongside valid OpenSSH public keys in `~/.ssh/authorized_keys`.
+- **Tailscale:** checks `tailscale status --json` (`KeyExpiry` so the host doesn't silently expire after 180 days), whether Tailscale runs as a boot-time root daemon (`tailscaled` / Standalone `sysext`) vs user-session app (`user-app`), and a strict RFC 6598 (`100.64.0.0/10` on `utun*`) + running Tailscale daemon fallback.
+- **Primary network interface:** checks `route -n get default` against `networksetup -listallhardwareports` to warn if a 24/7 server is running primarily on Wi-Fi instead of wired Ethernet.
 - **Remote Management (ARD) & Legacy VNC:** warns if `ARDAgent` is active (overrides Screen Sharing ACLs) or `VNCLegacyConnectionsEnabled` (8-char DES password) is enabled.
 - **OrbStack (when installed):** reads `orbctl config get memory_mib`/`cpu` and checks `/Applications/OrbStack.app` for an unapproved `com.apple.quarantine` flag (which can block unattended login-item startup after reboot; fix with a clean `ditto` copy + `xattr -dr com.apple.quarantine` swap).
 - **APFS local snapshots:** counts `tmutil listlocalsnapshots /` (read-only; never auto-deleted).
 - **Headless display:** checks `system_profiler SPDisplaysDataType` and warns only if no display is active (modern Apple Silicon Macs often provide a native 1080p virtual display without any HDMI dongle; older macOS/Intel hosts or cold boots may still need a virtual display or dummy plug for GUI automation).
-- **SSH keys, Homebrew in `~/.zshenv`, `gui/<uid>` session, `launchctl limit maxfiles`, `tmux`, and Docker context.**
+- **SSH keys, Homebrew in `~/.zshenv`, `gui/<uid>` session, `launchctl limit maxfiles`, `tmux`, MDM status, and Docker context.**
