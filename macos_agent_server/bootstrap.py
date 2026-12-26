@@ -149,6 +149,9 @@ def bootstrap_screen_sharing(*, dry_run: bool = False) -> str:
 
 def bootstrap_ethernet_first(*, dry_run: bool = False) -> str:
     """Move enabled Ethernet service(s) ahead of Wi-Fi in macOS network service order."""
+    if dry_run and (sys.platform != "darwin" or not Path("/usr/sbin/networksetup").is_file()):
+        print("  [dry-run] sudo /usr/sbin/networksetup -ordernetworkservices <Ethernet before Wi-Fi>")
+        return "dry-run (networksetup unavailable on this host)"
     rc, out = cmd_out(["/usr/sbin/networksetup", "-listnetworkserviceorder"])
     if rc != 0:
         raise RuntimeError(f"networksetup -listnetworkserviceorder failed: {out}")
