@@ -143,6 +143,102 @@ class TestNetworkInspection(unittest.TestCase):
         )
         self.assertTrue(host_inspect.has_tailscale_utun_ip(valid_upper))
 
+    def test_parse_tailscale_boot_daemon_classifies_root_vs_user(self):
+        self.assertEqual(
+            host_inspect.parse_tailscale_boot_daemon("root /opt/homebrew/opt/tailscale/bin/tailscaled\n"),
+            "tailscaled",
+        )
+        self.assertEqual(
+            host_inspect.parse_tailscale_boot_daemon(
+                "root /Library/SystemExtensions/abc/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/IPNExtension\n"
+            ),
+            "sysext",
+        )
+        self.assertEqual(
+            host_inspect.parse_tailscale_boot_daemon(
+                "alice /Applications/Tailscale.app/Contents/PlugIns/IPNExtension.appex/Contents/MacOS/IPNExtension\n"
+            ),
+            "user-app",
+        )
+        self.assertIsNone(host_inspect.parse_tailscale_boot_daemon("root /sbin/launchd\n"))
+
+    def test_parse_screen_lock_and_primary_network(self):
+        self.assertFalse(host_inspect.parse_screen_lock_status("2026-12-26 sysadminctl[1:1] screenLock is off"))
+        self.assertTrue(host_inspect.parse_screen_lock_status("sysadminctl[1:1] screenLock is immediate"))
+        self.assertTrue(host_inspect.parse_screen_lock_status("sysadminctl[1:1] screenLock delay is 300 seconds"))
+        self.assertIsNone(host_inspect.parse_screen_lock_status("unexpected output"))
+
+        hwports = (
+            "Hardware Port: Ethernet\nDevice: en0\n\n"
+            "Hardware Port: Wi-Fi\nDevice: en1\n"
+        )
+        self.assertEqual(
+            host_inspect.parse_primary_network("   route to: default\n  interface: en0\n", hwports),
+            {"interface": "en0", "type": "Ethernet"},
+        )
+        self.assertEqual(
+            host_inspect.parse_primary_network("  interface: en1\n", hwports),
+            {"interface": "en1", "type": "Wi-Fi"},
+        )
+
+    def test_build_readiness_checklist_surfaces_warnings_and_ok_states(self):
+        hw = {"platform": "darwin"}
+        boot_warn = {
+            "filevault_on": True,
+            "auto_login_user": None,
+            "screen_lock_on": True,
+            "gui_session_available": False,
+        }
+        det_warn = {
+            "remote_access": {"ssh_enabled": False, "screen_sharing_enabled": False},
+            "remote_management": {"ard_active": True, "legacy_vnc_enabled": True},
+            "ssh_authorized_keys_count": 0,
+            "tailscale": {"active": True, "boot_daemon": "user-app", "key_expiry": "2027-01-01T00:00:00Z"},
+            "primary_network": {"interface": "en1", "type": "Wi-Fi"},
+            "zshenv_has_homebrew": False,
+            "displays": [],
+            "orbstack": {"installed": True, "app_quarantined": True},
+            "mdm": {"enrolled": False},
+        }
+        items_warn = {
+            i["id"]: i
+            for i in host_inspect.build_readiness_checklist(hw, boot_warn, det_warn, has_homebrew=True)
+        }
+        for key in (
+            "filevault", "auto_login", "screen_lock", "gui_session",
+            "ssh_enabled", "ssh_keys", "screen_sharing", "remote_management",
+            "tailscale", "primary_network", "zshenv_homebrew", "display", "orbstack_quarantine",
+        ):
+            self.assertEqual(items_warn[key]["status"], "warn", f"{key} should warn")
+            self.assertTrue(items_warn[key]["security_tradeoff"])
+            self.assertTrue(items_warn[key]["action"])
+        self.assertEqual(items_warn["mdm"]["status"], "info")
+
+        boot_ok = {
+            "filevault_on": False,
+            "auto_login_user": "agent",
+            "screen_lock_on": False,
+            "gui_session_available": True,
+        }
+        det_ok = {
+            "remote_access": {"ssh_enabled": True, "screen_sharing_enabled": True},
+            "remote_management": {"ard_active": False, "legacy_vnc_enabled": False},
+            "ssh_authorized_keys_count": 2,
+            "tailscale": {"active": True, "boot_daemon": "tailscaled", "key_expiry": None},
+            "primary_network": {"interface": "en0", "type": "Ethernet"},
+            "zshenv_has_homebrew": True,
+            "displays": ["1920 x 1080"],
+            "orbstack": {"installed": True, "app_quarantined": False},
+            "mdm": {"enrolled": True},
+        }
+        items_ok = {
+            i["id"]: i
+            for i in host_inspect.build_readiness_checklist(hw, boot_ok, det_ok, has_homebrew=True)
+        }
+        self.assertNotIn("orbstack_quarantine", items_ok)
+        for key, item in items_ok.items():
+            self.assertEqual(item["status"], "ok", f"{key} should be ok")
+
 
 class TestRenderedArtifacts(unittest.TestCase):
     def test_pf_anchor_without_rescue_ip(self):
@@ -629,10 +725,21 @@ class TestCLISubprocess(unittest.TestCase):
         res = subprocess.run([sys.executable, str(CLI_PATH), "inspect", "--json"], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        for key in ("hardware", "boot", "detected", "warnings", "recommended_config"):
+        for key in ("hardware", "boot", "detected", "readiness", "warnings", "recommended_config"):
             self.assertIn(key, data)
         self.assertIn("filevault_on", data["boot"])
+        self.assertIn("screen_lock_on", data["boot"])
         self.assertIn("launchctl_maxfiles", data["detected"])
+        self.assertIn("remote_access", data["detected"])
+        self.assertIn("primary_network", data["detected"])
+        self.assertIn("boot_daemon", data["detected"]["tailscale"])
+        self.assertIsInstance(data["readiness"], list)
+
+        readiness_cli = subprocess.run(
+            [sys.executable, str(CLI_PATH), "inspect", "--readiness", "--redact"], capture_output=True, text=True
+        )
+        self.assertEqual(readiness_cli.returncode, 0, readiness_cli.stderr)
+        self.assertIn("Unattended Boot & Remote Access Readiness:", readiness_cli.stdout)
 
         red = subprocess.run(
             [sys.executable, str(CLI_PATH), "inspect", "--json", "--redact"], capture_output=True, text=True

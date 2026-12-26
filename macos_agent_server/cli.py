@@ -42,8 +42,9 @@ def _run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_inspect = sub.add_parser("inspect", help="Read-only host discovery (hardware, boot/FileVault, tools, APFS, displays, MDM)")
-    p_inspect.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+    p_inspect = sub.add_parser("inspect", help="Read-only host discovery (hardware, boot/FileVault, remote access, tools, readiness)")
+    p_inspect.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON (includes structured readiness checklist)")
+    p_inspect.add_argument("--readiness", action="store_true", help="Print the full unattended-boot readiness checklist with security trade-offs")
     p_inspect.add_argument("--redact", action="store_true", help="Redact personal paths, usernames, and IP/DNS details for public sharing")
 
     p_init = sub.add_parser("init-config", help="Generate a config.json tailored to this Mac from live inspection")
@@ -113,16 +114,35 @@ def _run_cli(argv: list[str] | None = None) -> int:
         orb_str = (
             f"{orb['memory_mib']}MiB/{orb['cpu']}cpu" if orb.get("memory_mib") and orb.get("cpu") else ("installed" if orb["installed"] else "no")
         )
+        ra = det.get("remote_access") or {}
+        ssh_str = "on" if ra.get("ssh_enabled") else ("off" if ra.get("ssh_enabled") is False else "unknown")
+        vnc_str = "on" if ra.get("screen_sharing_enabled") else ("off" if ra.get("screen_sharing_enabled") is False else "unknown")
+        ts = det["tailscale"]
+        ts_meta = f"daemon={ts.get('boot_daemon') or 'none'}, key_expiry={ts['key_expiry'] or 'off'}"
+        sl = boot.get("screen_lock_on")
+        sl_str = "on" if sl is True else ("off" if sl is False else "unknown")
+        pn = det.get("primary_network") or {}
+        pn_str = f"{pn['interface']} ({pn['type'] or 'unknown'})" if pn.get("interface") else "unknown"
         print(f"Host:             macOS {hw['macos_version'] or hw['platform']} ({hw['arch']}) | RAM: {hw['ram_gb']} GB | Disk: {hw['disk_free_gb']}/{hw['disk_total_gb']} GB free | Battery: {'yes' if hw['has_battery'] else 'no'}")
-        print(f"Boot readiness:   FileVault={'on' if boot['filevault_on'] else 'off'} | AutoLogin={boot['auto_login_user'] or 'none'} | GUI session={'yes' if boot['gui_session_available'] else 'no'} | sudo -n={'yes' if boot['sudo_noninteractive'] else 'no'}")
+        print(f"Boot readiness:   FileVault={'on' if boot['filevault_on'] else 'off'} | AutoLogin={boot['auto_login_user'] or 'none'} | ScreenLock={sl_str} | GUI session={'yes' if boot['gui_session_available'] else 'no'} | sudo -n={'yes' if boot['sudo_noninteractive'] else 'no'}")
+        print(f"Remote access:    SSH={ssh_str} (keys={det['ssh_authorized_keys_count']}) | Screen Sharing={vnc_str} | Tailscale={'active' if ts['active'] else 'off'} ({ts_meta})")
+        print(f"Network & MDM:    Primary={pn_str} | LAN={', '.join(det['lan_interfaces'])} | MDM={'enrolled' if det['mdm']['enrolled'] else 'no'}")
         print(f"AI CLIs:          {', '.join(det['ai_clis']) or 'none detected'}")
         print(f"Tooling:          {', '.join(det['package_managers']) or 'none'} | tmux={'yes' if det['tmux_installed'] else 'no'} | OrbStack={orb_str}")
         print(f"Checkouts:        {', '.join(det['checkout_roots']) or 'none detected'}")
         print(f"Worktrees:        {', '.join(det['worktree_roots']) or 'none detected'}")
-        print(f"Network & MDM:    LAN={', '.join(det['lan_interfaces'])} | Tailscale={'active' if det['tailscale']['active'] else 'off'} (key_expiry={det['tailscale']['key_expiry'] or 'off'}) | MDM={'enrolled' if det['mdm']['enrolled'] else 'no'}")
-        print(f"System details:   launchd maxfiles={mf_str} | APFS snapshots={det['apfs_local_snapshots']} | Displays={len(det['displays'])} | SSH keys={det['ssh_authorized_keys_count']}")
+        print(f"System details:   launchd maxfiles={mf_str} | APFS snapshots={det['apfs_local_snapshots']} | Displays={len(det['displays'])} | ~/.zshenv brew={'yes' if det['zshenv_has_homebrew'] else 'no'}")
         rec = data["recommended_config"]["tidy"]
         print(f"Suggested tidy:   low_gb={rec['low_gb']}, alert_gb={rec['alert_gb']}")
+        if args.readiness:
+            print("\nUnattended Boot & Remote Access Readiness:")
+            for item in data["readiness"]:
+                tag = item["status"].upper().ljust(4)
+                print(f"  [{tag}] {item['id']:<20} {item['summary']}")
+                if item["status"] != "ok":
+                    print(f"         Trade-off: {item['security_tradeoff']}")
+                    if item["action"]:
+                        print(f"         Action:    {item['action']}")
         for w in data["warnings"]:
             print(f"WARNING: {w}")
         return 0

@@ -118,8 +118,53 @@ def _tailscale_daemon_running() -> bool:
     return False
 
 
+def parse_tailscale_boot_daemon(ps_output: str) -> str | None:
+    """Classify Tailscale daemon privilege from `ps -eo user,comm` output.
+
+    Returns:
+      - 'tailscaled': root-owned tailscaled (e.g. Homebrew LaunchDaemon) — connects before login
+      - 'sysext': root-owned IPNExtension (Tailscale Standalone SysExt) — can connect before login
+      - 'user-app': non-root IPNExtension/tailscaled (e.g. Mac App Store app) — waits for console login
+      - None: no Tailscale daemon process detected
+    """
+    seen_sysext_root = False
+    seen_user_app = False
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        user, comm = parts[0], parts[1].strip()
+        base = os.path.basename(comm)
+        if base == "tailscaled":
+            if user == "root":
+                return "tailscaled"
+            seen_user_app = True
+        elif base == "IPNExtension":
+            if user == "root":
+                seen_sysext_root = True
+            else:
+                seen_user_app = True
+    if seen_sysext_root:
+        return "sysext"
+    if seen_user_app:
+        return "user-app"
+    return None
+
+
+def _detect_tailscale_boot_daemon() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    rc, out = _cmd_out(["/bin/ps", "-eo", "user,comm"], timeout=5)
+    return parse_tailscale_boot_daemon(out) if rc == 0 else None
+
+
 def _detect_tailscale() -> dict[str, Any]:
-    info: dict[str, Any] = {"active": False, "key_expiry": None, "dns_name": ""}
+    info: dict[str, Any] = {
+        "active": False,
+        "boot_daemon": _detect_tailscale_boot_daemon(),
+        "key_expiry": None,
+        "dns_name": "",
+    }
     if sys.platform != "darwin":
         return info
     ts_bin = shutil.which("tailscale") or (
@@ -144,6 +189,60 @@ def _detect_tailscale() -> dict[str, Any]:
     if rc == 0 and has_tailscale_utun_ip(ifcfg) and _tailscale_daemon_running():
         info["active"] = True
     return info
+
+
+def _detect_remote_access() -> dict[str, bool | None]:
+    """Detect whether Remote Login (SSH) and Apple Screen Sharing LaunchDaemons are enabled."""
+    if sys.platform != "darwin":
+        return {"ssh_enabled": None, "screen_sharing_enabled": None}
+    rc_ssh, _ = _cmd_out(["/bin/launchctl", "print", "system/com.openssh.sshd"], timeout=5)
+    rc_vnc, _ = _cmd_out(["/bin/launchctl", "print", "system/com.apple.screensharing"], timeout=5)
+    return {
+        "ssh_enabled": rc_ssh == 0,
+        "screen_sharing_enabled": rc_vnc == 0,
+    }
+
+
+def parse_primary_network(route_output: str, hwports_output: str) -> dict[str, str | None]:
+    """Identify the active default-route interface and its hardware port type (Ethernet vs Wi-Fi)."""
+    m = re.search(r"^\s*interface:\s*(\S+)", route_output, re.MULTILINE)
+    if not m:
+        return {"interface": None, "type": None}
+    iface = m.group(1).strip()
+    port_type: str | None = None
+    for block in hwports_output.split("\n\n"):
+        port_m = re.search(r"Hardware Port:\s*(.+)", block)
+        dev_m = re.search(r"Device:\s*(\S+)", block)
+        if port_m and dev_m and dev_m.group(1).strip() == iface:
+            raw = port_m.group(1).strip()
+            if "Wi-Fi" in raw:
+                port_type = "Wi-Fi"
+            elif "Ethernet" in raw or "LAN" in raw:
+                port_type = "Ethernet"
+            else:
+                port_type = raw
+            break
+    return {"interface": iface, "type": port_type}
+
+
+def _detect_primary_network() -> dict[str, str | None]:
+    if sys.platform != "darwin":
+        return {"interface": None, "type": None}
+    rc_r, out_r = _cmd_out(["/sbin/route", "-n", "get", "default"], timeout=5)
+    rc_h, out_h = _cmd_out(["/usr/sbin/networksetup", "-listallhardwareports"], timeout=5)
+    if rc_r != 0:
+        return {"interface": None, "type": None}
+    return parse_primary_network(out_r, out_h if rc_h == 0 else "")
+
+
+def parse_screen_lock_status(output: str) -> bool | None:
+    """Parse `sysadminctl -screenLock status` output (returns False if off, True if on, None if unknown)."""
+    low = output.lower()
+    if "screenlock is off" in low:
+        return False
+    if "screenlock is immediate" in low or "screenlock delay is" in low:
+        return True
+    return None
 
 
 def _detect_remote_management() -> dict[str, Any]:
@@ -175,6 +274,7 @@ def _detect_boot_readiness() -> dict[str, Any]:
         return {
             "filevault_on": None,
             "auto_login_user": None,
+            "screen_lock_on": None,
             "gui_session_available": False,
             "sudo_noninteractive": False,
         }
@@ -184,11 +284,14 @@ def _detect_boot_readiness() -> dict[str, Any]:
         "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser",
     ])
     auto_user = al_out.strip() if rc_al == 0 and al_out.strip() else None
+    rc_sl, sl_out = _cmd_out(["/usr/sbin/sysadminctl", "-screenLock", "status"], timeout=5)
+    screen_lock_on = parse_screen_lock_status(sl_out) if rc_sl == 0 else None
     rc_gui, _ = _cmd_out(["/bin/launchctl", "print", f"gui/{os.getuid()}"])
     rc_sudo, _ = _cmd_out(["/usr/bin/sudo", "-n", "true"])
     return {
         "filevault_on": fv_on,
         "auto_login_user": auto_user,
+        "screen_lock_on": screen_lock_on,
         "gui_session_available": rc_gui == 0,
         "sudo_noninteractive": rc_sudo == 0,
     }
@@ -302,6 +405,302 @@ def _redact_path(path_str: str, home_str: str) -> str:
     return path_str.replace(home_str, "~", 1) if path_str.startswith(home_str) else path_str
 
 
+def build_readiness_checklist(
+    hw: dict[str, Any],
+    boot: dict[str, Any],
+    detected: dict[str, Any],
+    *,
+    has_homebrew: bool = False,
+) -> list[dict[str, str]]:
+    """Build an ordered unattended-server readiness checklist with security trade-offs and actions."""
+    items: list[dict[str, str]] = []
+    is_darwin = hw.get("platform") == "darwin"
+
+    # 1. FileVault
+    fv = boot.get("filevault_on")
+    if fv is True:
+        items.append({
+            "id": "filevault",
+            "status": "warn",
+            "summary": "FileVault is ON (unattended power-loss reboot pauses at pre-boot unlock)",
+            "security_tradeoff": (
+                "Turning FileVault off leaves the internal volume unencrypted at rest — only disable on a physically "
+                "secured host. On macOS 26+ Apple Silicon, you can keep FileVault ON and use pre-boot SSH unlock instead."
+            ),
+            "action": "System Settings -> Privacy & Security -> FileVault (turn off for zero-touch reboots, or keep on and configure macOS 26+ pre-boot SSH).",
+        })
+    elif fv is False:
+        items.append({
+            "id": "filevault",
+            "status": "ok",
+            "summary": "FileVault is off (zero-touch reboot supported)",
+            "security_tradeoff": "Internal disk is not FileVault-encrypted at rest; keep this Mac in a physically secured location.",
+            "action": "",
+        })
+
+    # 2. Automatic login
+    if is_darwin:
+        al = boot.get("auto_login_user")
+        if al:
+            items.append({
+                "id": "auto_login",
+                "status": "ok",
+                "summary": f"Automatic login is enabled ({al})",
+                "security_tradeoff": "The console unlocks automatically on boot; require physical security and restrict network admin ports.",
+                "action": "",
+            })
+        else:
+            items.append({
+                "id": "auto_login",
+                "status": "warn",
+                "summary": "Automatic login is OFF (user LaunchAgents & GUI apps will not start after reboot)",
+                "security_tradeoff": "Enabling automatic login auto-unlocks the console on boot (only possible with FileVault off and only safe on a physically secured host).",
+                "action": "System Settings -> Users & Groups -> Automatically log in as <your user>.",
+            })
+
+    # 3. Screen lock
+    sl = boot.get("screen_lock_on")
+    if sl is True:
+        items.append({
+            "id": "screen_lock",
+            "status": "warn",
+            "summary": "Screen lock on wake/screensaver is ON (can block headless GUI/Computer Use)",
+            "security_tradeoff": "Disabling screen lock means anyone with physical console access gets an unlocked session.",
+            "action": "System Settings -> Lock Screen -> Require password after screen saver begins or display is turned off -> Never.",
+        })
+    elif sl is False:
+        items.append({
+            "id": "screen_lock",
+            "status": "ok",
+            "summary": "Screen lock is off",
+            "security_tradeoff": "Console does not auto-lock; keep host physically secured.",
+            "action": "",
+        })
+
+    # 4. GUI console session
+    if is_darwin:
+        if boot.get("gui_session_available"):
+            items.append({
+                "id": "gui_session",
+                "status": "ok",
+                "summary": "Active gui/<uid> console session detected",
+                "security_tradeoff": "User LaunchAgents (tidy, reaper, bloat, tmux) can bootstrap immediately.",
+                "action": "",
+            })
+        else:
+            items.append({
+                "id": "gui_session",
+                "status": "warn",
+                "summary": "No active gui/<uid> session (user LaunchAgents cannot bootstrap over pure SSH)",
+                "security_tradeoff": "None — required by macOS launchd for user-domain agents.",
+                "action": "Log in once via local console or Screen Sharing (and enable Automatic Login so it survives reboots).",
+            })
+
+    # 5. Remote Login (SSH) & keys
+    ra = detected.get("remote_access") or {}
+    if ra.get("ssh_enabled") is True:
+        items.append({
+            "id": "ssh_enabled",
+            "status": "ok",
+            "summary": "Remote Login (SSH) is enabled",
+            "security_tradeoff": "Expose SSH only over Tailscale (via opt-in `pf` module) and enforce key-only auth (opt-in `ssh` module).",
+            "action": "",
+        })
+    elif ra.get("ssh_enabled") is False:
+        items.append({
+            "id": "ssh_enabled",
+            "status": "warn",
+            "summary": "Remote Login (SSH) is OFF",
+            "security_tradeoff": "Enabling SSH opens port 22 on LAN until hardened with the opt-in `ssh` (key-only) and `pf` (LAN block) modules.",
+            "action": "System Settings -> General -> Sharing -> Remote Login -> ON.",
+        })
+
+    key_count = int(detected.get("ssh_authorized_keys_count") or 0)
+    if key_count > 0:
+        items.append({
+            "id": "ssh_keys",
+            "status": "ok",
+            "summary": f"{key_count} valid OpenSSH public key(s) in ~/.ssh/authorized_keys",
+            "security_tradeoff": "Ready for key-only SSH hardening (`apply --include-ssh`).",
+            "action": "",
+        })
+    else:
+        items.append({
+            "id": "ssh_keys",
+            "status": "warn",
+            "summary": "No valid OpenSSH public keys found in ~/.ssh/authorized_keys",
+            "security_tradeoff": "Password SSH is vulnerable to brute-force; install an Ed25519 key before enabling `ssh` hardening.",
+            "action": "From your workstation: `ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<mac-ip>` and verify key login.",
+        })
+
+    # 6. Screen Sharing & Remote Management (ARD / Legacy VNC)
+    if ra.get("screen_sharing_enabled") is True:
+        items.append({
+            "id": "screen_sharing",
+            "status": "ok",
+            "summary": "Apple Screen Sharing is enabled (GUI recovery fallback)",
+            "security_tradeoff": "Port 5900 listens on LAN by default; restrict it to Tailscale with the opt-in `pf` module.",
+            "action": "",
+        })
+    elif ra.get("screen_sharing_enabled") is False:
+        items.append({
+            "id": "screen_sharing",
+            "status": "warn",
+            "summary": "Apple Screen Sharing is OFF (no GUI fallback if SSH or a macOS consent prompt blocks)",
+            "security_tradeoff": "Opens port 5900 (SRP account auth); keep legacy VNC off and block LAN port 5900 with `pf`.",
+            "action": "System Settings -> General -> Sharing -> Screen Sharing -> ON (do NOT enable legacy VNC password).",
+        })
+
+    rm = detected.get("remote_management") or {}
+    if rm.get("ard_active") or rm.get("legacy_vnc_enabled"):
+        bad = []
+        if rm.get("ard_active"):
+            bad.append("ARD (ARDAgent)")
+        if rm.get("legacy_vnc_enabled"):
+            bad.append("Legacy VNC (8-char DES)")
+        items.append({
+            "id": "remote_management",
+            "status": "warn",
+            "summary": f"Risky remote management active: {', '.join(bad)}",
+            "security_tradeoff": "Legacy VNC truncates passwords to an 8-char DES hash; ARD silently overrides Screen Sharing ACLs.",
+            "action": "Disable Remote Management in System Settings -> General -> Sharing (keep only Screen Sharing without VNC password).",
+        })
+    elif is_darwin:
+        items.append({
+            "id": "remote_management",
+            "status": "ok",
+            "summary": "ARD and legacy 8-char DES VNC are off",
+            "security_tradeoff": "Screen Sharing uses full macOS account SRP authentication.",
+            "action": "",
+        })
+
+    # 7. Tailscale (active + boot daemon + key expiry)
+    ts = detected.get("tailscale") or {}
+    if not ts.get("active"):
+        items.append({
+            "id": "tailscale",
+            "status": "warn",
+            "summary": "Tailscale is not active",
+            "security_tradeoff": "Without a private mesh VPN, admin ports rely on LAN exposure; do NOT enable `pf` without `pf.rescue_lan_ip`.",
+            "action": "Install Homebrew `tailscale` LaunchDaemon (`brew install tailscale && sudo brew services start tailscale`) or Tailscale Standalone SysExt, then disable key expiry.",
+        })
+    elif ts.get("boot_daemon") == "user-app":
+        items.append({
+            "id": "tailscale",
+            "status": "warn",
+            "summary": "Tailscale is active as a user-session app (will not connect before console login)",
+            "security_tradeoff": "If Auto-Login ever breaks after a macOS update, a user-only Tailscale app cannot bring remote access back.",
+            "action": "Switch to boot-time root daemon (`brew install tailscale && sudo brew services start tailscale`) or Tailscale Standalone SysExt with Unattended Mode.",
+        })
+    elif ts.get("key_expiry"):
+        items.append({
+            "id": "tailscale",
+            "status": "warn",
+            "summary": f"Tailscale key expiry is ON ({ts['key_expiry']})",
+            "security_tradeoff": "An expired node key silently cuts off remote access after ~180 days; disabling expiry relies on tailnet ACLs/revocation.",
+            "action": "In Tailscale Admin Console -> Machines -> this Mac -> Disable key expiry.",
+        })
+    else:
+        daemon_label = ts.get("boot_daemon") or "active"
+        items.append({
+            "id": "tailscale",
+            "status": "ok",
+            "summary": f"Tailscale active ({daemon_label}, key expiry disabled)",
+            "security_tradeoff": "Manage access via Tailscale ACLs; never restart `tailscaled` remotely without a rescue path.",
+            "action": "",
+        })
+
+    # 8. Primary network interface (Ethernet vs Wi-Fi)
+    pn = detected.get("primary_network") or {}
+    if pn.get("type") == "Wi-Fi":
+        items.append({
+            "id": "primary_network",
+            "status": "warn",
+            "summary": f"Primary network is Wi-Fi ({pn.get('interface')})",
+            "security_tradeoff": "Reliability risk: Wi-Fi drops, power-save glitches, and pre-boot reconnect failures are common on unattended servers.",
+            "action": "Connect wired Ethernet and place Ethernet above Wi-Fi in System Settings -> Network -> Service Order.",
+        })
+    elif pn.get("interface"):
+        items.append({
+            "id": "primary_network",
+            "status": "ok",
+            "summary": f"Primary network is {pn.get('type') or 'wired'} ({pn.get('interface')})",
+            "security_tradeoff": "Wired interface avoids Wi-Fi roaming/sleep drops.",
+            "action": "",
+        })
+
+    # 9. Homebrew in ~/.zshenv
+    if has_homebrew:
+        if detected.get("zshenv_has_homebrew"):
+            items.append({
+                "id": "zshenv_homebrew",
+                "status": "ok",
+                "summary": "`/opt/homebrew/bin` is configured in ~/.zshenv",
+                "security_tradeoff": "Non-interactive SSH commands and LaunchAgents can resolve Homebrew tools.",
+                "action": "",
+            })
+        else:
+            items.append({
+                "id": "zshenv_homebrew",
+                "status": "warn",
+                "summary": "Homebrew is installed but `/opt/homebrew/bin` is missing from ~/.zshenv",
+                "security_tradeoff": "Non-interactive SSH commands (`ssh host 'tmux ls'`) fail to find brew/AI CLIs without PATH in ~/.zshenv.",
+                "action": "Add `export PATH=\"/opt/homebrew/bin:/opt/homebrew/sbin:$PATH\"` to `~/.zshenv`.",
+            })
+
+    # 10. Display
+    if is_darwin:
+        displays = detected.get("displays") or []
+        if displays:
+            items.append({
+                "id": "display",
+                "status": "ok",
+                "summary": f"{len(displays)} active display(s) reported",
+                "security_tradeoff": "GUI apps and Computer Use have an active display pipeline.",
+                "action": "",
+            })
+        else:
+            items.append({
+                "id": "display",
+                "status": "warn",
+                "summary": "No active display reported by SPDisplaysDataType",
+                "security_tradeoff": "GUI automation / Computer Use may stall or fall back to low resolution on cold boot.",
+                "action": "Connect via native Apple Screen Sharing (virtual display), install BetterDisplay, or attach an HDMI dummy plug.",
+            })
+
+    # 11. OrbStack quarantine (only if installed)
+    orb = detected.get("orbstack") or {}
+    if orb.get("installed") and orb.get("app_quarantined"):
+        items.append({
+            "id": "orbstack_quarantine",
+            "status": "warn",
+            "summary": "/Applications/OrbStack.app has an unapproved com.apple.quarantine flag",
+            "security_tradeoff": "Approve only after verifying the downloaded bundle signature (`codesign -dvv /Applications/OrbStack.app`).",
+            "action": "Open OrbStack once in Screen Sharing to approve, or swap in a clean `ditto` copy without quarantine (see docs/SETUP-GUIDE.md).",
+        })
+
+    # 12. MDM enrollment (optional info)
+    mdm_st = detected.get("mdm") or {}
+    if mdm_st.get("enrolled"):
+        items.append({
+            "id": "mdm",
+            "status": "ok",
+            "summary": "MDM enrolled (can deploy least-privilege PPPC & quiet-notification profiles)",
+            "security_tradeoff": "Review generated `.mobileconfig` payloads before installing; keep NanoMDM behind Tailscale/auth.",
+            "action": "",
+        })
+    elif is_darwin:
+        items.append({
+            "id": "mdm",
+            "status": "info",
+            "summary": "No MDM enrolled (optional; needed only to pre-approve TCC prompts & silence Notification Center)",
+            "security_tradeoff": "Local MDM grants powerful profile management; keep NanoMDM bound to localhost/Tailscale with strong auth.",
+            "action": "Optional: see `mdm/nanomdm-docker/README.md` and run `./macos-agent-server mdm-profiles`.",
+        })
+
+    return items
+
+
 def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     """Collect a read-only snapshot of the current Mac for human or AI-agent setup."""
     home = Path.home()
@@ -313,6 +712,7 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     worktree_roots = [str(home / d) for d in STANDARD_WORKTREE_DIRS if (home / d).is_dir()]
     mdm_apps = discover_installed_mdm_apps()
     lan_interfaces = _detect_lan_interfaces()
+    primary_network = _detect_primary_network()
     tailscale = _detect_tailscale()
     ssh_client = os.environ.get("SSH_CLIENT", "").split()
     ssh_client_ip = ssh_client[0] if ssh_client else ""
@@ -323,9 +723,11 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     displays = _detect_displays()
     docker = _detect_docker()
     orbstack = _detect_orbstack()
+    remote_access = _detect_remote_access()
     remote_mgmt = _detect_remote_management()
     auth_keys = home / ".ssh/authorized_keys"
     ssh_keys_count = count_valid_ssh_keys(auth_keys.read_text(errors="ignore")) if auth_keys.is_file() else 0
+    has_homebrew = Path("/opt/homebrew/bin/brew").is_file()
     zshenv = home / ".zshenv"
     zshenv_has_brew = zshenv.is_file() and "/opt/homebrew/bin" in zshenv.read_text(errors="ignore")
 
@@ -339,13 +741,24 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
             "(macOS 26+ Apple Silicon supports password-based SSH pre-boot unlock; keep FileVault on if physical security matters)."
         )
     if sys.platform == "darwin" and not boot["auto_login_user"]:
-        warnings.append("Automatic login is not set: user LaunchAgents (including tidy/reaper/Tailscale app) will not start after reboot until someone logs in.")
+        warnings.append("Automatic login is not set: user LaunchAgents (including tidy/reaper/tmux) will not start after reboot until someone logs in.")
+    if boot["screen_lock_on"] is True:
+        warnings.append("Screen lock is enabled: disable screen lock on wake/screensaver if running unattended GUI/Computer Use on a physically secured server.")
     if sys.platform == "darwin" and not boot["gui_session_available"]:
-        warnings.append("No active gui/<uid> session detected: user LaunchAgent modules (bloat, tidy, reaper) cannot bootstrap over pure SSH without a logged-in console session.")
+        warnings.append("No active gui/<uid> session detected: user LaunchAgent modules (bloat, tidy, reaper, tmux) cannot bootstrap over pure SSH without a logged-in console session.")
+    if remote_access["ssh_enabled"] is False:
+        warnings.append("Remote Login (SSH) is OFF: enable it in System Settings -> General -> Sharing -> Remote Login.")
+    if remote_access["screen_sharing_enabled"] is False:
+        warnings.append("Apple Screen Sharing is OFF: enable it in System Settings -> General -> Sharing -> Screen Sharing as a GUI fallback.")
     if not tailscale["active"]:
         warnings.append("Tailscale is not active: do NOT enable `pf` without setting and verifying `pf.rescue_lan_ip`.")
-    elif tailscale["key_expiry"]:
-        warnings.append(f"Tailscale key expiry is enabled ({tailscale['key_expiry']}): disable key expiry in Tailscale admin console for an unattended server.")
+    else:
+        if tailscale.get("boot_daemon") == "user-app":
+            warnings.append("Tailscale is running only as a user-session app: switch to root `tailscaled` (Homebrew LaunchDaemon) or Standalone SysExt so VPN connects before console login.")
+        if tailscale["key_expiry"]:
+            warnings.append(f"Tailscale key expiry is enabled ({tailscale['key_expiry']}): disable key expiry in Tailscale admin console for an unattended server.")
+    if primary_network.get("type") == "Wi-Fi":
+        warnings.append(f"Primary default route uses Wi-Fi ({primary_network.get('interface')}): wired Ethernet is strongly recommended for a 24/7 headless server.")
     if apfs_snapshots and apfs_snapshots > 0:
         warnings.append(f"{apfs_snapshots} local APFS Time Machine snapshot(s) present: snapshots can hold disk space after file deletion (inspect with `tmutil listlocalsnapshots /`).")
     if sys.platform == "darwin" and not displays:
@@ -360,12 +773,12 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     if orbstack["installed"] and orbstack["app_quarantined"]:
         warnings.append(
             "/Applications/OrbStack.app carries an unapproved com.apple.quarantine attribute: "
-            "it may block on a first-launch Gatekeeper prompt after an unattended reboot (see docs/RATIONALE.md)."
+            "it may block on a first-launch Gatekeeper prompt after an unattended reboot (see docs/SETUP-GUIDE.md)."
         )
     if docker["installed"] and docker["is_local"] is False:
         shown_ctx = "<redacted-context>" if redact else docker["context"]
         warnings.append(f"Active Docker context ({shown_ctx}) is remote: keep `tidy.docker_builder_prune=false`.")
-    if Path("/opt/homebrew/bin/brew").is_file() and not zshenv_has_brew:
+    if has_homebrew and not zshenv_has_brew:
         warnings.append("Homebrew is installed but `/opt/homebrew/bin` was not found in `~/.zshenv` (non-interactive SSH commands may miss Homebrew tools).")
 
     recommended = copy.deepcopy(DEFAULT_CONFIG)
@@ -401,29 +814,35 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
         if docker.get("context") and docker.get("is_local") is False:
             docker["context"] = "<redacted-context>"
 
+    detected = {
+        "ai_clis": installed_clis,
+        "package_managers": installed_tools,
+        "checkout_roots": checkout_roots,
+        "worktree_roots": worktree_roots,
+        "mdm_apps": mdm_apps,
+        "lan_interfaces": lan_interfaces,
+        "primary_network": primary_network,
+        "tailscale": tailscale,
+        "ssh_client_ip": ssh_client_ip,
+        "ssh_authorized_keys_count": ssh_keys_count,
+        "zshenv_has_homebrew": zshenv_has_brew,
+        "launchctl_maxfiles": launchctl_maxfiles,
+        "apfs_local_snapshots": apfs_snapshots,
+        "displays": displays,
+        "docker": docker,
+        "orbstack": orbstack,
+        "tmux_installed": bool(_which_with_brew("tmux")),
+        "remote_access": remote_access,
+        "remote_management": remote_mgmt,
+        "mdm": mdm_status,
+    }
+    readiness = build_readiness_checklist(hw, boot, detected, has_homebrew=has_homebrew)
+
     return {
         "hardware": hw,
         "boot": boot,
-        "detected": {
-            "ai_clis": installed_clis,
-            "package_managers": installed_tools,
-            "checkout_roots": checkout_roots,
-            "worktree_roots": worktree_roots,
-            "mdm_apps": mdm_apps,
-            "lan_interfaces": lan_interfaces,
-            "tailscale": tailscale,
-            "ssh_client_ip": ssh_client_ip,
-            "ssh_authorized_keys_count": ssh_keys_count,
-            "zshenv_has_homebrew": zshenv_has_brew,
-            "launchctl_maxfiles": launchctl_maxfiles,
-            "apfs_local_snapshots": apfs_snapshots,
-            "displays": displays,
-            "docker": docker,
-            "orbstack": orbstack,
-            "tmux_installed": bool(_which_with_brew("tmux")),
-            "remote_management": remote_mgmt,
-            "mdm": mdm_status,
-        },
+        "detected": detected,
+        "readiness": readiness,
         "warnings": warnings,
         "recommended_config": recommended,
     }
