@@ -37,6 +37,8 @@ class TestAgentReaper(unittest.TestCase):
             ("/opt/homebrew/bin/node /opt/homebrew/bin/gemini", "gemini"),
             ("/opt/homebrew/bin/opencode", "opencode"),
             ("/usr/bin/python3 /opt/homebrew/bin/aider --model sonnet", "aider"),
+            ("/x/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python /opt/homebrew/bin/aider", "aider"),
+            ("/x/bin/python3.12 /x/bin/aider", "aider"),
             ("/usr/local/bin/cursor-agent", "cursor-agent"),
             ("/opt/homebrew/bin/copilot", "copilot"),
         ):

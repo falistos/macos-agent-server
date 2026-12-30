@@ -68,6 +68,8 @@ def _csv_tuple(name: str) -> tuple[str, ...]:
 
 MAJOR_AGENTS = {"claude", "codex", "gemini", "opencode", "aider", "cursor-agent", "copilot"}
 AGENTS = MAJOR_AGENTS | _csv_set("AGENT_REAPER_EXTRA_AGENTS")
+# Framework builds of Python on macOS run as `.../Python.app/Contents/MacOS/Python`.
+INTERPRETER_RE = re.compile(r"node|bun|python[\d.]*", re.IGNORECASE)
 SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "login", "fish"}
 
 PROTECTED_CMD_FRAGMENTS = (
@@ -169,7 +171,7 @@ def is_agent(command: str, agents: set[str] = AGENTS) -> bool:
     base = os.path.basename(first)
     if base in agents or "/claude/versions/" in first:
         return True
-    if base in ("node", "bun", "python", "python3") and len(parts) >= 2:
+    if INTERPRETER_RE.fullmatch(base) and len(parts) >= 2:
         if os.path.basename(parts[1]) in agents:
             return True
     return False
@@ -205,7 +207,7 @@ def is_protected_chain(chain: list[str], protected: set[str] = PROTECTED_ANCESTO
             first_base = os.path.basename(parts[0])
             if first_base == "t3":
                 return True
-            if first_base in ("node", "bun", "python", "python3") and len(parts) >= 2:
+            if INTERPRETER_RE.fullmatch(first_base) and len(parts) >= 2:
                 if os.path.basename(parts[1]) == "t3":
                     return True
     return False
