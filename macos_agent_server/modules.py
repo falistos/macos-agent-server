@@ -549,6 +549,7 @@ def uninstall_all(cfg: dict[str, Any], *, dry_run: bool, restore: bool = False) 
         run_cmd(["rmdir", str(support_dir)], sudo=True, dry_run=dry_run)  # Fails safely if anything else is in it.
     for suffix in ("tidy", "reaper"):
         remove_file(home / ".local/bin" / f"{prefix}-{suffix}", sudo=False)
+        remove_file(home / ".local/state" / f"macos-agent-server-{suffix}.json", sudo=False)
     remove_zshenv_homebrew_block(home, dry_run=dry_run)
 
     if restore:
