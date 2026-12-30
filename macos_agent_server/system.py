@@ -24,6 +24,14 @@ PMSET_SETTINGS: dict[str, int] = {
 }
 PMSET_CORE_KEYS = frozenset({"sleep", "disksleep", "displaysleep", "standby", "powernap", "tcpkeepalive", "ttyskeepawake"})
 
+SOFTWARE_UPDATE_PLIST = "/Library/Preferences/com.apple.SoftwareUpdate"
+SOFTWARE_UPDATE_KEYS: dict[str, bool] = {
+    "AutomaticDownload": False,
+    "AutomaticallyInstallMacOSUpdates": False,
+    "CriticalUpdateInstall": True,
+    "ConfigDataInstall": True,
+}
+
 # (domain, key, type, value, current_host)
 UI_DEFAULTS: list[tuple[str, str, str, Any, bool]] = [
     ("NSGlobalDomain", "NSAutomaticWindowAnimationsEnabled", "bool", False, False),
@@ -45,57 +53,17 @@ GIT_SETTINGS: dict[str, str] = {
     "core.commitgraph": "true",
 }
 
-BLOAT_AGENTS: tuple[str, ...] = (
-    "com.apple.photoanalysisd",
-    "com.apple.mediaanalysisd",
-    "com.apple.cloudphotod",
-    "com.apple.photolibraryd",
-    "com.apple.parsecd",
-    "com.apple.parsec-fbf",
-    "com.apple.suggestd",
-    "com.apple.intelligenceplatformd",
-    "com.apple.intelligencetasksd",
-    "com.apple.intelligenceflowd",
-    "com.apple.intelligencecontextd",
-    "com.apple.knowledgeconstructiond",
-    "com.apple.spotlightknowledged",
-    "com.apple.hybridsearchd",
-    "com.apple.peopled",
-    "com.apple.ap.promotedcontentd",
-    "com.apple.tipsd",
-    "com.apple.triald",
-    "com.apple.duetexpertd",
-    "com.apple.gamed",
-    "com.apple.ScreenTimeAgent",
-    "com.apple.Siri.agent",
-    "com.apple.assistantd",
-    "com.apple.siriknowledged",
-)
-BLOAT_CHECK_AGENTS = BLOAT_AGENTS[:3]
-
-
-def safe_print(msg: str) -> None:
-    """Print to stdout without crashing on closed PTYs (OSError EIO after SIGHUP)."""
+def cmd_out(args: list[str], timeout: int = 15, env: dict[str, str] | None = None) -> tuple[int, str]:
     try:
-        print(msg, flush=True)
-    except OSError:
-        pass
-
-
-def cmd_out(args: list[str], timeout: int = 15) -> tuple[int, str]:
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode, (r.stdout + "\n" + r.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, str(e)
 
 
-def cmd_out_with_env(args: list[str], *, env: dict[str, str] | None = None, timeout: int = 15) -> tuple[int, str]:
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
-        return r.returncode, (r.stdout + "\n" + r.stderr).strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return 1, ""
+def has_battery() -> bool:
+    rc, out = cmd_out(["/usr/bin/pmset", "-g", "batt"])
+    return rc == 0 and "InternalBattery" in out
 
 
 def run_cmd(
@@ -165,12 +133,15 @@ def bootstrap_agent(plist_path: Path, label: str, *, dry_run: bool) -> None:
     run_cmd(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], dry_run=dry_run, check=not dry_run)
 
 
-def tmux_has_active_sessions(tmux_bin: str | None = None, *, out_env_fn: Any = None) -> bool:
-    """Check whether the DEFAULT tmux server (ignoring any outer $TMUX socket) has >= 1 live session."""
+def tmux_sessions_active(tmux_bin: str | None = None) -> bool | None:
+    """Return whether the default tmux server has sessions, or None when that cannot be determined."""
     bin_path = tmux_bin or shutil.which("tmux", path=f"{os.environ.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin")
     if not bin_path:
         return False
-    clean_env = {k: v for k, v in os.environ.items() if k != "TMUX"}
-    runner = out_env_fn or cmd_out_with_env
-    rc, out = runner([bin_path, "-N", "list-sessions"], env=clean_env)
-    return rc == 0 and bool(out.strip())
+    # Without $TMUX, the probe reaches the default server instead of the one this shell runs in.
+    rc, out = cmd_out([bin_path, "-N", "list-sessions"], env={k: v for k, v in os.environ.items() if k != "TMUX"})
+    if rc == 0:
+        return bool(out)
+    if any(m in out for m in ("no server running", "no sessions", "No such file or directory")):
+        return False
+    return None

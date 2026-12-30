@@ -121,7 +121,10 @@ def bootstrap_screen_sharing(*, dry_run: bool = False) -> str:
     """Enable Apple Screen Sharing while disabling ARD and legacy 8-char DES VNC."""
     print("  Trade-off: Screen Sharing opens TCP 5900 (SRP account auth) on LAN until `pf` is enabled.")
     if Path(KICKSTART_BIN).is_file() or dry_run:
-        run_cmd([KICKSTART_BIN, "-deactivate", "-configure", "-access", "-off"], sudo=True, dry_run=dry_run)
+        run_cmd(
+            [KICKSTART_BIN, "-deactivate", "-configure", "-access", "-off"],
+            sudo=True, dry_run=dry_run, check=not dry_run,
+        )
     run_cmd(
         [
             "/usr/bin/defaults", "write",

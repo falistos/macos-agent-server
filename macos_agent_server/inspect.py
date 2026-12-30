@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_CONFIG, recommended_disk_thresholds
-from .mdm import discover_installed_mdm_apps
+from .mdm import AUTO_MDM_APP_CANDIDATES, discover_installed_mdm_apps
+from .system import cmd_out, has_battery
 
 MAJOR_AI_CLIS = ("claude", "codex", "gemini", "opencode", "aider", "cursor-agent", "copilot")
 KNOWN_PACKAGE_MANAGERS = (
@@ -31,25 +32,10 @@ STANDARD_WORKTREE_DIRS = (
 TAILSCALE_UTUN_IP_RE = re.compile(r"\binet 100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d+\.\d+\b")
 
 
-def _cmd_out(args: list[str], timeout: int = 10) -> tuple[int, str]:
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, (r.stdout + "\n" + r.stderr).strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return 1, ""
-
-
-def _detect_battery() -> bool:
-    if sys.platform != "darwin":
-        return False
-    rc, out = _cmd_out(["/usr/bin/pmset", "-g", "batt"])
-    return rc == 0 and "InternalBattery" in out
-
-
 def _detect_lan_interfaces() -> list[str]:
     if sys.platform != "darwin":
         return ["en0", "en1"]
-    rc, out = _cmd_out(["/usr/sbin/networksetup", "-listallhardwareports"])
+    rc, out = cmd_out(["/usr/sbin/networksetup", "-listallhardwareports"])
     if rc != 0:
         return ["en0", "en1"]
     ifaces: list[str] = []
@@ -112,7 +98,7 @@ def count_valid_ssh_keys(text: str) -> int:
 
 def _tailscale_daemon_running() -> bool:
     for cmd in (["/usr/bin/pgrep", "-x", "tailscaled"], ["/usr/bin/pgrep", "-f", "IPNExtension"]):
-        rc, out = _cmd_out(cmd, timeout=5)
+        rc, out = cmd_out(cmd, timeout=5)
         if rc == 0 and out.strip():
             return True
     return False
@@ -154,7 +140,7 @@ def parse_tailscale_boot_daemon(ps_output: str) -> str | None:
 def _detect_tailscale_boot_daemon() -> str | None:
     if sys.platform != "darwin":
         return None
-    rc, out = _cmd_out(["/bin/ps", "-eo", "user,comm"], timeout=5)
+    rc, out = cmd_out(["/bin/ps", "-eo", "user,comm"], timeout=5)
     return parse_tailscale_boot_daemon(out) if rc == 0 else None
 
 
@@ -163,6 +149,7 @@ def _detect_tailscale() -> dict[str, Any]:
         "active": False,
         "boot_daemon": _detect_tailscale_boot_daemon(),
         "key_expiry": None,
+        "key_expiry_known": False,
         "dns_name": "",
     }
     if sys.platform != "darwin":
@@ -173,19 +160,20 @@ def _detect_tailscale() -> dict[str, Any]:
         else None
     )
     if ts_bin:
-        rc, out = _cmd_out([ts_bin, "status", "--json"])
+        rc, out = cmd_out([ts_bin, "status", "--json"])
         if rc == 0 and out.startswith("{"):
             try:
-                parsed = json.loads(out)
+                parsed, _ = json.JSONDecoder().raw_decode(out)  # Tailscale may print warnings after the JSON.
                 self_node = parsed.get("Self") or {}
                 info["active"] = parsed.get("BackendState") == "Running"
                 info["key_expiry"] = self_node.get("KeyExpiry")
+                info["key_expiry_known"] = bool(self_node)
                 info["dns_name"] = str(self_node.get("DNSName", "")).rstrip(".")
                 return info
             except ValueError:
                 pass
     # Fallback ONLY when both a CGNAT utun IP AND a Tailscale process exist (never confuses other VPNs).
-    rc, ifcfg = _cmd_out(["/sbin/ifconfig"])
+    rc, ifcfg = cmd_out(["/sbin/ifconfig"])
     if rc == 0 and has_tailscale_utun_ip(ifcfg) and _tailscale_daemon_running():
         info["active"] = True
     return info
@@ -195,8 +183,8 @@ def _detect_remote_access() -> dict[str, bool | None]:
     """Detect whether Remote Login (SSH) and Apple Screen Sharing LaunchDaemons are enabled."""
     if sys.platform != "darwin":
         return {"ssh_enabled": None, "screen_sharing_enabled": None}
-    rc_ssh, _ = _cmd_out(["/bin/launchctl", "print", "system/com.openssh.sshd"], timeout=5)
-    rc_vnc, _ = _cmd_out(["/bin/launchctl", "print", "system/com.apple.screensharing"], timeout=5)
+    rc_ssh, _ = cmd_out(["/bin/launchctl", "print", "system/com.openssh.sshd"], timeout=5)
+    rc_vnc, _ = cmd_out(["/bin/launchctl", "print", "system/com.apple.screensharing"], timeout=5)
     return {
         "ssh_enabled": rc_ssh == 0,
         "screen_sharing_enabled": rc_vnc == 0,
@@ -228,8 +216,8 @@ def parse_primary_network(route_output: str, hwports_output: str) -> dict[str, s
 def _detect_primary_network() -> dict[str, str | None]:
     if sys.platform != "darwin":
         return {"interface": None, "type": None}
-    rc_r, out_r = _cmd_out(["/sbin/route", "-n", "get", "default"], timeout=5)
-    rc_h, out_h = _cmd_out(["/usr/sbin/networksetup", "-listallhardwareports"], timeout=5)
+    rc_r, out_r = cmd_out(["/sbin/route", "-n", "get", "default"], timeout=5)
+    rc_h, out_h = cmd_out(["/usr/sbin/networksetup", "-listallhardwareports"], timeout=5)
     if rc_r != 0:
         return {"interface": None, "type": None}
     return parse_primary_network(out_r, out_h if rc_h == 0 else "")
@@ -249,8 +237,8 @@ def _detect_remote_management() -> dict[str, Any]:
     """Detect ARD (Apple Remote Desktop) and legacy VNC (8-char DES) which override Screen Sharing."""
     if sys.platform != "darwin":
         return {"ard_active": False, "legacy_vnc_enabled": False}
-    rc_ard, out_ard = _cmd_out(["/usr/bin/pgrep", "-x", "ARDAgent"], timeout=5)
-    rc_vnc, out_vnc = _cmd_out([
+    rc_ard, out_ard = cmd_out(["/usr/bin/pgrep", "-x", "ARDAgent"], timeout=5)
+    rc_vnc, out_vnc = cmd_out([
         "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.RemoteManagement", "VNCLegacyConnectionsEnabled",
     ], timeout=5)
     return {
@@ -262,7 +250,7 @@ def _detect_remote_management() -> dict[str, Any]:
 def _detect_mdm_status() -> dict[str, Any]:
     if sys.platform != "darwin":
         return {"enrolled": False, "user_approved": False}
-    rc, out = _cmd_out(["/usr/bin/profiles", "status", "-type", "enrollment"])
+    rc, out = cmd_out(["/usr/bin/profiles", "status", "-type", "enrollment"])
     return {
         "enrolled": rc == 0 and "MDM enrollment: Yes" in out,
         "user_approved": rc == 0 and "User Approved" in out,
@@ -278,16 +266,16 @@ def _detect_boot_readiness() -> dict[str, Any]:
             "gui_session_available": False,
             "sudo_noninteractive": False,
         }
-    rc_fv, fv_out = _cmd_out(["/usr/bin/fdesetup", "status"])
+    rc_fv, fv_out = cmd_out(["/usr/bin/fdesetup", "status"])
     fv_on = None if rc_fv != 0 else ("FileVault is On" in fv_out)
-    rc_al, al_out = _cmd_out([
+    rc_al, al_out = cmd_out([
         "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser",
     ])
     auto_user = al_out.strip() if rc_al == 0 and al_out.strip() else None
-    rc_sl, sl_out = _cmd_out(["/usr/sbin/sysadminctl", "-screenLock", "status"], timeout=5)
+    rc_sl, sl_out = cmd_out(["/usr/sbin/sysadminctl", "-screenLock", "status"], timeout=5)
     screen_lock_on = parse_screen_lock_status(sl_out) if rc_sl == 0 else None
-    rc_gui, _ = _cmd_out(["/bin/launchctl", "print", f"gui/{os.getuid()}"])
-    rc_sudo, _ = _cmd_out(["/usr/bin/sudo", "-n", "true"])
+    rc_gui, _ = cmd_out(["/bin/launchctl", "print", f"gui/{os.getuid()}"])
+    rc_sudo, _ = cmd_out(["/usr/bin/sudo", "-n", "true"])
     return {
         "filevault_on": fv_on,
         "auto_login_user": auto_user,
@@ -300,7 +288,7 @@ def _detect_boot_readiness() -> dict[str, Any]:
 def _detect_launchctl_maxfiles() -> dict[str, str | None]:
     if sys.platform != "darwin":
         return {"soft": None, "hard": None}
-    rc, out = _cmd_out(["/bin/launchctl", "limit", "maxfiles"])
+    rc, out = cmd_out(["/bin/launchctl", "limit", "maxfiles"])
     if rc == 0:
         parts = out.split()
         if len(parts) >= 3:
@@ -311,7 +299,7 @@ def _detect_launchctl_maxfiles() -> dict[str, str | None]:
 def _detect_apfs_snapshots() -> int | None:
     if sys.platform != "darwin":
         return None
-    rc, out = _cmd_out(["/usr/bin/tmutil", "listlocalsnapshots", "/"])
+    rc, out = cmd_out(["/usr/bin/tmutil", "listlocalsnapshots", "/"])
     if rc != 0:
         return None
     return sum(1 for line in out.splitlines() if "com.apple." in line)
@@ -320,7 +308,7 @@ def _detect_apfs_snapshots() -> int | None:
 def _detect_displays() -> list[str]:
     if sys.platform != "darwin":
         return []
-    rc, out = _cmd_out(["/usr/sbin/system_profiler", "SPDisplaysDataType"])
+    rc, out = cmd_out(["/usr/sbin/system_profiler", "SPDisplaysDataType"])
     if rc != 0:
         return []
     return [m.group(1).strip() for m in re.finditer(r"Resolution:\s*(.+)", out)]
@@ -339,15 +327,15 @@ def _detect_orbstack() -> dict[str, Any]:
     mem_mib = None
     cpu = None
     if orb_bin:
-        rc_m, out_m = _cmd_out([orb_bin, "config", "get", "memory_mib"], timeout=5)
+        rc_m, out_m = cmd_out([orb_bin, "config", "get", "memory_mib"], timeout=5)
         if rc_m == 0 and out_m.strip().isdigit():
             mem_mib = int(out_m.strip())
-        rc_c, out_c = _cmd_out([orb_bin, "config", "get", "cpu"], timeout=5)
+        rc_c, out_c = cmd_out([orb_bin, "config", "get", "cpu"], timeout=5)
         if rc_c == 0 and out_c.strip().isdigit():
             cpu = int(out_c.strip())
     quarantined = False
     if sys.platform == "darwin" and orb_app.exists():
-        rc_q, out_q = _cmd_out(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(orb_app)], timeout=5)
+        rc_q, out_q = cmd_out(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(orb_app)], timeout=5)
         # Bit 0x0040 in the leading hex flags marks a user-approved quarantine (e.g. 00c1 / 01c1).
         if rc_q == 0 and out_q.strip():
             flags_hex = out_q.strip().split(";", 1)[0]
@@ -358,24 +346,6 @@ def _detect_orbstack() -> dict[str, Any]:
     return {"installed": True, "memory_mib": mem_mib, "cpu": cpu, "app_quarantined": quarantined}
 
 
-def _detect_docker() -> dict[str, Any]:
-    docker_bin = _which_with_brew("docker")
-    if not docker_bin:
-        return {"installed": False, "context": None, "is_local": None, "stopped_containers": None}
-    rc_ctx, ctx = _cmd_out([docker_bin, "context", "show"])
-    ctx_name = ctx.strip() if rc_ctx == 0 else None
-    host = os.environ.get("DOCKER_HOST", "").strip()
-    if host:
-        is_local = host.startswith("unix://")
-    else:
-        rc_ep, ep = _cmd_out([docker_bin, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
-        ep_s = ep.strip()
-        is_local = rc_ep == 0 and (ep_s == "" or ep_s.startswith("unix://"))
-    rc_ps, ps_out = _cmd_out([docker_bin, "ps", "-aq", "--filter", "status=exited"])
-    stopped = len([l for l in ps_out.splitlines() if l.strip()]) if rc_ps == 0 else None
-    return {"installed": True, "context": ctx_name, "is_local": is_local, "stopped_containers": stopped}
-
-
 def _detect_hardware_and_disk() -> dict[str, Any]:
     home = Path.home()
     st = os.statvfs(home)
@@ -383,12 +353,12 @@ def _detect_hardware_and_disk() -> dict[str, Any]:
     free_gb = round(st.f_bavail * st.f_frsize / 2**30, 1)
     ram_gb = 0.0
     if sys.platform == "darwin":
-        rc, mem = _cmd_out(["/usr/sbin/sysctl", "-n", "hw.memsize"])
+        rc, mem = cmd_out(["/usr/sbin/sysctl", "-n", "hw.memsize"])
         if rc == 0 and mem.strip().isdigit():
             ram_gb = round(int(mem.strip()) / 2**30, 1)
     macos_ver = ""
     if sys.platform == "darwin":
-        _, macos_ver = _cmd_out(["/usr/bin/sw_vers", "-productVersion"])
+        _, macos_ver = cmd_out(["/usr/bin/sw_vers", "-productVersion"])
     return {
         "platform": sys.platform,
         "arch": platform.machine(),
@@ -397,8 +367,13 @@ def _detect_hardware_and_disk() -> dict[str, Any]:
         "ram_gb": ram_gb,
         "disk_total_gb": total_gb,
         "disk_free_gb": free_gb,
-        "has_battery": _detect_battery(),
+        "has_battery": has_battery(),
     }
+
+
+def _redact_app(path_str: str) -> str:
+    """Keep well-known app names; hide custom ones."""
+    return path_str if path_str in AUTO_MDM_APP_CANDIDATES else "<redacted-app>"
 
 
 def _redact_path(path_str: str, home_str: str) -> str:
@@ -484,7 +459,7 @@ def build_readiness_checklist(
                 "id": "gui_session",
                 "status": "ok",
                 "summary": "Active gui/<uid> console session detected",
-                "security_tradeoff": "User LaunchAgents (tidy, reaper, bloat, tmux) can bootstrap immediately.",
+                "security_tradeoff": "User LaunchAgents (tidy, reaper, tmux) can bootstrap immediately.",
                 "action": "",
             })
         else:
@@ -600,8 +575,16 @@ def build_readiness_checklist(
             "security_tradeoff": "An expired node key silently cuts off remote access after ~180 days; disabling expiry relies on tailnet ACLs/revocation.",
             "action": "In Tailscale Admin Console -> Machines -> this Mac -> Disable key expiry.",
         })
+    elif not ts.get("key_expiry_known") or not ts.get("boot_daemon"):
+        items.append({
+            "id": "tailscale",
+            "status": "warn",
+            "summary": "Tailscale is active, but its boot daemon or key expiry could not be verified",
+            "security_tradeoff": "An unverified setup can stay offline after a reboot or when the node key expires.",
+            "action": "Run `tailscale status --json` on this Mac and check that the daemon runs as root.",
+        })
     else:
-        daemon_label = ts.get("boot_daemon") or "active"
+        daemon_label = ts["boot_daemon"]
         items.append({
             "id": "tailscale",
             "status": "ok",
@@ -735,7 +718,6 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
     launchctl_maxfiles = _detect_launchctl_maxfiles()
     apfs_snapshots = _detect_apfs_snapshots()
     displays = _detect_displays()
-    docker = _detect_docker()
     orbstack = _detect_orbstack()
     remote_access = _detect_remote_access()
     remote_mgmt = _detect_remote_management()
@@ -767,8 +749,8 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
         tailscale["dns_name"] = "<redacted>" if tailscale["dns_name"] else ""
         if boot["auto_login_user"]:
             boot["auto_login_user"] = "<redacted-user>"
-        if docker.get("context") and docker.get("is_local") is False:
-            docker["context"] = "<redacted-context>"
+        mdm_apps = [_redact_app(p) for p in mdm_apps]
+        recommended["mdm"]["apps"] = mdm_apps
 
     detected = {
         "ai_clis": installed_clis,
@@ -785,7 +767,6 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
         "launchctl_maxfiles": launchctl_maxfiles,
         "apfs_local_snapshots": apfs_snapshots,
         "displays": displays,
-        "docker": docker,
         "orbstack": orbstack,
         "tmux_installed": bool(_which_with_brew("tmux")),
         "remote_access": remote_access,
@@ -796,7 +777,7 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
 
     warnings: list[str] = []
     if hw["has_battery"]:
-        warnings.append("Internal battery detected (laptop): consider skipping `power` or keeping display sleep.")
+        warnings.append("Laptop detected: `power` changes the AC profile only, so this Mac still sleeps on battery.")
     for item in readiness:
         if item["status"] == "warn":
             action = item.get("action")
@@ -806,10 +787,6 @@ def inspect_host(*, redact: bool = False) -> dict[str, Any]:
             f"{apfs_snapshots} local APFS Time Machine snapshot(s) present: "
             "snapshots can hold disk space after file deletion (inspect with `tmutil listlocalsnapshots /`)."
         )
-    if docker["installed"] and docker["is_local"] is False:
-        shown_ctx = "<redacted-context>" if redact else docker["context"]
-        warnings.append(f"Active Docker context ({shown_ctx}) is remote: keep `tidy.docker_builder_prune=false`.")
-
     return {
         "hardware": hw,
         "boot": boot,

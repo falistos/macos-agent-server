@@ -26,6 +26,9 @@ def load_tidy():
 
 
 tidy = load_tidy()
+# Keep the developer's own git settings (fsmonitor, hooks, templates) out of the fixtures.
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+REAL_RUN = tidy.run
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -42,37 +45,18 @@ def _git(cwd: Path, *args: str) -> None:
 
 
 class TestAgentTidy(unittest.TestCase):
-    def test_safe_defaults(self):
-        self.assertEqual(tidy.target_cask_dirs(), [])
-        self.assertFalse(tidy.ALLOW_DOCKER_BUILDER_PRUNE)
-        self.assertFalse(tidy.TRIM_ALL_USER_LOGS)
-
-    def test_auto_discover_homebrew_cli_casks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bin_dir = root / "bin"
-            caskroom = root / "Caskroom"
-            bin_dir.mkdir()
-            (caskroom / "codex" / "1.0").mkdir(parents=True)
-            (caskroom / "opencode" / "2.0").mkdir(parents=True)
-            (caskroom / "gui-only-app" / "1.0").mkdir(parents=True)
-
-            codex_bin = caskroom / "codex" / "1.0" / "codex"
-            opencode_bin = caskroom / "opencode" / "2.0" / "opencode"
-            codex_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            opencode_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-
-            (bin_dir / "codex").symlink_to(codex_bin)
-            (bin_dir / "opencode").symlink_to(opencode_bin)
-            regular = root / "regular"
-            regular.write_text("ok", encoding="utf-8")
-            (bin_dir / "regular").symlink_to(regular)
-
-            discovered = tidy.target_cask_dirs(setting="auto", bin_dir=bin_dir, caskroom=caskroom)
-            self.assertEqual([p.name for p in discovered], ["codex", "opencode"])
-            self.assertEqual(tidy.target_cask_dirs(setting="off", bin_dir=bin_dir, caskroom=caskroom), [])
-            explicit = tidy.target_cask_dirs(setting="gui-only-app", bin_dir=bin_dir, caskroom=caskroom)
-            self.assertEqual([p.name for p in explicit], ["gui-only-app"])
+    def test_dry_run_flags_and_unknown_arguments(self):
+        for flag in ("-n", "--dry-run"):
+            with mock.patch.object(tidy, "tidy") as step, mock.patch.object(tidy, "alert_low_space"), mock.patch.object(
+                tidy, "save_state"
+            ) as save:
+                tidy.main([flag])
+                self.assertTrue(tidy.DRY)
+                step.assert_called_once()
+                save.assert_not_called()
+        tidy.DRY = False
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            tidy.main(["--dryrun"])
 
     def test_in_place_log_trim_preserves_inode_and_bounded_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,7 +66,7 @@ class TestAgentTidy(unittest.TestCase):
             orig_inode = lf.stat().st_ino
             self.assertGreater(lf.stat().st_size, 1024 * 1024)
 
-            trimmed = tidy.trim_log_file(lf, max_mb=1, keep_lines=100, dry=False)
+            trimmed = tidy.trim_log_file(lf, max_mb=1, keep_lines=100)
             self.assertTrue(trimmed)
             self.assertEqual(lf.stat().st_ino, orig_inode)
             remaining = lf.read_text(encoding="utf-8").splitlines()
@@ -93,7 +77,7 @@ class TestAgentTidy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lf = Path(tmp) / "small.log"
             lf.write_text("hello\n", encoding="utf-8")
-            self.assertFalse(tidy.trim_log_file(lf, max_mb=1, keep_lines=100, dry=False))
+            self.assertFalse(tidy.trim_log_file(lf, max_mb=1, keep_lines=100))
 
     def test_holds_work_protects_local_repo_without_remote_indefinitely(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,26 +205,49 @@ class TestAgentTidy(unittest.TestCase):
             cdir = Path(tmp) / "_npx"
             cdir.mkdir()
             (cdir / "mcp.js").write_text("running", encoding="utf-8")
-            # lsof failed (busy=None) -> MUST NOT delete
-            tidy._remove_cache_dir_if_idle(cdir, None, "cache-npx")
-            self.assertTrue(cdir.exists())
-            # Open file inside cache -> MUST NOT delete
-            tidy._remove_cache_dir_if_idle(cdir, [os.path.realpath(cdir / "mcp.js")], "cache-npx")
-            self.assertTrue(cdir.exists())
+            for pairs in (None, [("node", os.path.realpath(cdir / "mcp.js"))]):
+                with mock.patch.object(tidy, "open_paths", return_value=pairs):
+                    tidy._remove_cache_dir_if_idle(cdir, "cache-npx")
+                self.assertTrue(cdir.exists())
+            with mock.patch.object(tidy, "open_paths", return_value=[]):
+                tidy._remove_cache_dir_if_idle(cdir, "cache-npx")
+            self.assertFalse(cdir.exists())
 
-    def test_docker_builder_prune_guards(self):
-        # Disabled by default and never runs in routine mode
-        with mock.patch.object(tidy, "run") as mock_run:
-            tidy.tidy_container_builder_cache(tidy.ROUTINE, pressure=False)
-            tidy.tidy_container_builder_cache(tidy.PRESSURE, pressure=True)
-            mock_run.assert_not_called()
+    def test_skip_cleaners_covers_pip3(self):
+        with mock.patch.object(tidy, "SKIP_CLEANERS", {"pip"}), mock.patch.object(
+            tidy.shutil, "which", return_value="/usr/bin/pip3"
+        ), mock.patch.object(tidy, "run") as run:
+            tidy._prune_with("pip3", "cache", "purge")
+            run.assert_not_called()
 
-        # Even when opted in, remote Docker context must not run builder prune (and podman is never called)
-        with mock.patch.object(tidy, "ALLOW_DOCKER_BUILDER_PRUNE", True), mock.patch.object(
-            tidy, "is_local_docker_context", return_value=False
-        ), mock.patch.object(tidy, "run") as mock_run:
-            tidy.tidy_container_builder_cache(tidy.CRITICAL, pressure=True)
-            mock_run.assert_not_called()
+    def test_tidy_tmp_keeps_env_files_and_git_ignored_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            for name in ("plain", "secrets"):
+                (root / name).mkdir()
+                (root / name / "note.txt").write_text("x", encoding="utf-8")
+            (root / "secrets/.env").write_text("TOKEN=1", encoding="utf-8")
+            clone = root / "clone"
+            clone.mkdir()
+            _git(clone, "init", "-b", "main")
+            (clone / ".gitignore").write_text("*.db\nnode_modules/\n__pycache__/\n", encoding="utf-8")
+            _git(clone, "add", ".")
+            _git(clone, "commit", "-m", "c1")
+            _git(clone, "remote", "add", "origin", "https://example.invalid/repo.git")
+            _git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
+            for regenerable in ("node_modules/pkg", "src/__pycache__"):
+                (clone / regenerable).mkdir(parents=True)
+                (clone / regenerable / "x").write_text("x", encoding="utf-8")
+            self.assertFalse(tidy.holds_work(clone))
+            (clone / "scratch.db").write_text("rows", encoding="utf-8")
+            self.assertTrue(tidy.holds_work(clone))
+
+            real_realpath = os.path.realpath
+            with mock.patch.object(tidy, "run", side_effect=lambda args, **kw: (1, "") if args[0] in ("getconf", "find") else REAL_RUN(args, **kw)), mock.patch.object(
+                tidy.os.path, "realpath", side_effect=lambda p: str(root) if str(p) == "/tmp" else real_realpath(p)
+            ), mock.patch.object(tidy, "newest_ctime", return_value=0.0):
+                tidy.tidy_tmp([], tidy.ROUTINE)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["clone", "secrets"])
 
     def test_lsof_failure_returns_none(self):
         with mock.patch.object(tidy, "run", return_value=(1, "")):
@@ -250,21 +257,6 @@ class TestAgentTidy(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_TIDY_CHECKOUTS": "none", "AGENT_TIDY_WORKTREES": "none"}):
             self.assertEqual(tidy.checkout_roots(), [])
             self.assertEqual(tidy.worktree_roots(), [])
-
-    def test_is_local_docker_context_inspects_real_endpoint(self):
-        # Even if a context is named "orbstack", an ssh:// or tcp:// endpoint MUST fail safe
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("DOCKER_HOST", None)
-            with mock.patch.object(tidy, "run", return_value=(0, "ssh://example.invalid\n")):
-                self.assertFalse(tidy.is_local_docker_context())
-            with mock.patch.object(tidy, "run", return_value=(0, "tcp://10.0.0.5:2376\n")):
-                self.assertFalse(tidy.is_local_docker_context())
-            with mock.patch.object(tidy, "run", return_value=(0, "unix:///Users/example/.orbstack/run/docker.sock\n")):
-                self.assertTrue(tidy.is_local_docker_context())
-            with mock.patch.object(tidy, "run", return_value=(1, "")):
-                self.assertFalse(tidy.is_local_docker_context())
-        with mock.patch.dict(os.environ, {"DOCKER_HOST": "ssh://example.invalid"}):
-            self.assertFalse(tidy.is_local_docker_context())
 
     def test_holds_work_protects_raw_git_mixed_remotes_index_flags_and_env(self):
         import shutil

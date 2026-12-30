@@ -5,6 +5,7 @@ import fcntl
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -110,8 +111,62 @@ class TestAgentReaper(unittest.TestCase):
             12: (11, "ttys001", "cargo test", 5.0, "Sat Dec 26 10:00:00 2026"),
             20: (1, "ttys002", "codex", 1.0, "Sat Dec 26 10:00:00 2026"),
         }
-        self.assertTrue(reaper.has_active_children(10, procs))
-        self.assertFalse(reaper.has_active_children(20, procs))
+        now = 1_900_000_000.0
+        self.assertEqual(reaper.children_last_activity(20, procs, now, {}), None)
+        # A tool started after the session is work in progress, even when it uses no CPU.
+        procs[12] = (11, "ttys001", "cargo test", 5.0, "Sat Dec 26 12:00:00 2026")
+        self.assertEqual(reaper.children_last_activity(10, procs, now, {}), now)
+
+    def test_idle_mcp_server_does_not_protect_a_session_but_a_busy_one_does(self):
+        start = "Sat Dec 26 10:00:00 2026"
+        procs = {
+            10: (1, "??", "claude", 1.0, start),
+            11: (10, "??", "node /x/some-mcp/index.js", 3.0, "Sat Dec 26 10:00:05 2026"),
+        }
+        state: dict = {}
+        self.assertEqual(reaper.children_last_activity(10, procs, 1000.0, state), 1000.0)
+        self.assertEqual(reaper.children_last_activity(10, procs, 90000.0, state), 1000.0)
+        procs[11] = (10, "??", "node /x/some-mcp/index.js", 9.0, "Sat Dec 26 10:00:05 2026")
+        self.assertEqual(reaper.children_last_activity(10, procs, 95000.0, state), 95000.0)
+
+    def _run_main(self, procs, state, *, now, native=None):
+        """Run main() on a fake process table; return the pids it stopped and the saved state."""
+        with mock.patch.object(reaper, "processes", return_value=procs), mock.patch.object(
+            reaper, "load_state", return_value={"cpu": state}
+        ), mock.patch.object(reaper, "save_state") as save, mock.patch.object(
+            reaper, "stop", return_value=True
+        ) as stop, mock.patch.object(reaper, "native_session_activity", side_effect=native, return_value=None), mock.patch.object(
+            reaper.time, "time", return_value=now
+        ), mock.patch.object(reaper, "log"):
+            reaper.main([])
+        return [c.args[0] for c in stop.call_args_list], save.call_args.args[0]["cpu"]
+
+    def test_session_is_not_idle_right_after_a_long_tool_call(self):
+        start = "Sat Dec 26 10:00:00 2026"
+        agent = (1, "??", "codex", 1.0, start)
+        tool = (10, "??", "cargo test", 1.0, "Sat Dec 26 12:00:00 2026")
+        hour = 3600.0
+        _, state = self._run_main({10: agent}, {}, now=0.0)
+        stopped, state = self._run_main({10: agent, 11: tool}, state, now=5 * hour)
+        self.assertEqual(stopped, [])
+        stopped, state = self._run_main({10: agent}, state, now=5.5 * hour)
+        self.assertEqual(stopped, [])
+        stopped, _ = self._run_main({10: agent}, state, now=10 * hour)
+        self.assertEqual(stopped, [10])
+
+    def test_failed_probe_keeps_the_session(self):
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        for outcome in ({"return_value": failed}, {"side_effect": subprocess.TimeoutExpired("lsof", 20)}):
+            with mock.patch.object(reaper.subprocess, "run", **outcome), self.assertRaises(reaper.ProbeError):
+                reaper.lsof_names(1)
+        start = "Sat Dec 26 10:00:00 2026"
+        state = {f"10:{start}": {"cpu": 1.0, "last_active": 0.0}}
+        stopped, _ = self._run_main({10: (1, "??", "codex", 1.0, start)}, state, now=90000.0, native=reaper.ProbeError("x"))
+        self.assertEqual(stopped, [])
+
+    def test_unknown_arguments_are_rejected(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            reaper.main(["--dryrun"])
 
     def test_ephemeral_gui_apps_opt_in_by_default(self):
         # Default GUI_EPHEMERAL_APPS must be empty (opt-in only)

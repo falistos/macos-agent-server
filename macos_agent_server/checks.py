@@ -8,7 +8,7 @@ from typing import Any
 
 from .config import validate_label_prefix
 from .plists import pf_anchor_name
-from .system import BLOAT_CHECK_AGENTS, GIT_SETTINGS, PMSET_SETTINGS, cmd_out
+from .system import GIT_SETTINGS, PMSET_SETTINGS, cmd_out
 
 
 def _check_launchd_service(domain_target: str) -> tuple[bool, str]:
@@ -74,17 +74,6 @@ def check_spotlight(_cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
     return [("spotlight.data_volume", ok, out.splitlines()[-1].strip() if out else "no output")]
 
 
-def check_bloat(_cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
-    uid = os.getuid()
-    rc, out = cmd_out(["/bin/launchctl", "print-disabled", f"gui/{uid}"])
-    results: list[tuple[str, bool, str]] = []
-    for agent in BLOAT_CHECK_AGENTS:
-        pat = re.compile(rf'"{re.escape(agent)}"\s*=>\s*(disabled|true)')
-        ok = rc == 0 and bool(pat.search(out))
-        results.append((f"bloat.{agent}", ok, "disabled" if ok else "not disabled"))
-    return results
-
-
 def check_ui(_cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
     checks = [
         ("NSGlobalDomain", "NSAutomaticWindowAnimationsEnabled", ("0", "false"), False),
@@ -146,16 +135,24 @@ def check_pf(cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
     return results
 
 
+SSHD_EXPECTED = {
+    "passwordauthentication": "no",
+    "kbdinteractiveauthentication": "no",
+    "permitrootlogin": "no",
+    "pubkeyauthentication": "yes",
+}
+
+
 def check_ssh(cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
     prefix = validate_label_prefix(cfg["label_prefix"])
     dropin = Path("/etc/ssh/sshd_config.d") / f"050-{prefix}.conf"
-    file_ok = dropin.exists() and "PasswordAuthentication no" in dropin.read_text(errors="ignore")
-    results = [("ssh.hardening_dropin", file_ok, str(dropin) if file_ok else f"missing {dropin}")]
-    rc_t, out_t = cmd_out(["/usr/bin/sudo", "-n", "/usr/sbin/sshd", "-T"])
-    if rc_t == 0:
-        eff_ok = "passwordauthentication no" in out_t.lower() and "permitrootlogin no" in out_t.lower()
-        results.append(("ssh.effective_config", eff_ok, "sshd -T confirms key-only, no root" if eff_ok else "sshd -T does not enforce passwordauthentication no + permitrootlogin no"))
-    return results
+    results = [("ssh.hardening_dropin", dropin.exists(), str(dropin) if dropin.exists() else f"missing {dropin}")]
+    rc, out = cmd_out(["/usr/bin/sudo", "-n", "/usr/sbin/sshd", "-T"])
+    if rc != 0:
+        return results + [("ssh.effective_config", False, "cannot verify without sudo (run `sudo -v` first)")]
+    effective = dict(line.lower().split(None, 1) for line in out.splitlines() if " " in line)
+    wrong = [f"{k}={effective.get(k, 'unset')}" for k, v in SSHD_EXPECTED.items() if effective.get(k) != v]
+    return results + [("ssh.effective_config", not wrong, ", ".join(wrong) or "key-only, no root login")]
 
 
 def check_tmux(cfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
@@ -174,7 +171,6 @@ CHECK_HANDLERS = {
     "power": check_power,
     "sysctl": check_sysctl,
     "spotlight": check_spotlight,
-    "bloat": check_bloat,
     "ui": check_ui,
     "fseventsd": check_fseventsd,
     "git": check_git,

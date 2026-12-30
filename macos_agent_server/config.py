@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import re
@@ -9,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 VALID_CLEANERS = frozenset({
-    "tmp", "artifacts", "fsmonitor", "quarantine", "chrome", "logs", "caches",
+    "tmp", "artifacts", "fsmonitor", "chrome", "logs", "caches",
     "uv", "npx", "brew", "pnpm", "yarn", "bun", "pip", "go", "npm",
-    "cargo", "gradle", "xcode", "docker",
+    "cargo", "gradle", "xcode",
 })
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -32,8 +33,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ntfy_url": "",
         "worktree_roots": [],
         "checkout_roots": [],
-        "unquarantine_casks": "off",
-        "docker_builder_prune": False,
         "trim_all_user_logs": False,
         "skip_cleaners": [],
     },
@@ -93,6 +92,22 @@ def _is_finite_pos_num(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+def _check_str_list(name: str, value: Any) -> None:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() and "," not in v for v in value):
+        raise ValueError(f"{name} must be a list of non-empty strings without commas")
+
+
+def _check_roots(name: str, value: Any) -> None:
+    """Cleanup roots must be specific absolute directories, never a whole disk or home folder."""
+    _check_str_list(name, value)
+    for raw in value:
+        path = Path(raw).expanduser()
+        if not path.is_absolute() or ".." in path.parts or ":" in raw:
+            raise ValueError(f"{name}: {raw!r} must be an absolute path without '..' or ':'")
+        if len(path.parts) < 4 or path == Path.home():
+            raise ValueError(f"{name}: {raw!r} is too broad; use a project directory such as ~/workspace")
+
+
 def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     validate_label_prefix(cfg["label_prefix"])
     validate_label_prefix(cfg["mdm"]["profile_prefix"])
@@ -114,18 +129,16 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tidy thresholds must be finite numbers satisfying 0 < alert_gb < low_gb")
     if not isinstance(tidy["log_max_mb"], int) or isinstance(tidy["log_max_mb"], bool) or tidy["log_max_mb"] < 1:
         raise ValueError("tidy.log_max_mb must be an integer >= 1")
-    if not isinstance(tidy["docker_builder_prune"], bool):
-        raise ValueError("tidy.docker_builder_prune must be a boolean")
     if not isinstance(tidy["trim_all_user_logs"], bool):
         raise ValueError("tidy.trim_all_user_logs must be a boolean")
-    if not isinstance(tidy["skip_cleaners"], list):
-        raise ValueError("tidy.skip_cleaners must be a list")
+    _check_str_list("tidy.skip_cleaners", tidy["skip_cleaners"])
     bad_cleaners = [c for c in tidy["skip_cleaners"] if str(c).lower() not in VALID_CLEANERS]
     if bad_cleaners:
         raise ValueError(f"Unknown cleaner(s) in tidy.skip_cleaners: {', '.join(map(str, bad_cleaners))}")
-    casks = tidy["unquarantine_casks"]
-    if not (isinstance(casks, list) or (isinstance(casks, str) and casks.lower() in ("off", "auto"))):
-        raise ValueError("tidy.unquarantine_casks must be 'off', 'auto', or a list of cask names")
+    if not isinstance(tidy["ntfy_url"], str):
+        raise ValueError("tidy.ntfy_url must be a string")
+    _check_roots("tidy.worktree_roots", tidy["worktree_roots"])
+    _check_roots("tidy.checkout_roots", tidy["checkout_roots"])
 
     reaper = cfg["reaper"]
     if not isinstance(reaper["interval_seconds"], int) or reaper["interval_seconds"] < 60:
@@ -133,8 +146,7 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if not _is_finite_pos_num(reaper["cli_idle_hours"]) or not _is_finite_pos_num(reaper["gui_idle_hours"]):
         raise ValueError("reaper idle hours must be finite numbers > 0")
     for list_key in ("extra_agents", "protected_ancestors", "ephemeral_gui_apps", "window_close_apps", "keep_gui_apps"):
-        if not isinstance(reaper[list_key], list):
-            raise ValueError(f"reaper.{list_key} must be a list")
+        _check_str_list(f"reaper.{list_key}", reaper[list_key])
 
     pf = cfg["pf"]
     if not isinstance(pf["interfaces"], list) or not pf["interfaces"]:
@@ -148,8 +160,11 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise ValueError(f"Invalid TCP port in pf.blocked_ports: {port!r}")
     rescue = str(pf["rescue_lan_ip"]).strip()
-    if rescue and not re.fullmatch(r"[0-9a-fA-F:./]+", rescue):
-        raise ValueError(f"Invalid pf.rescue_lan_ip: {rescue!r}")
+    if rescue:
+        try:
+            ipaddress.ip_network(rescue, strict=False)
+        except ValueError:
+            raise ValueError(f"Invalid pf.rescue_lan_ip: {rescue!r}") from None
 
     if not isinstance(cfg["ssh"]["allow_users"], list):
         raise ValueError("ssh.allow_users must be a list")
@@ -161,8 +176,9 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(tmux_mf, int) or isinstance(tmux_mf, bool) or tmux_mf < 1024:
         raise ValueError("tmux.maxfiles must be an integer >= 1024")
 
-    if not (isinstance(cfg["mdm"]["apps"], list) or cfg["mdm"]["apps"] == "auto"):
-        raise ValueError("mdm.apps must be a list of paths or 'auto'")
+    if cfg["mdm"]["apps"] != "auto":
+        _check_str_list("mdm.apps", cfg["mdm"]["apps"])
+    _check_str_list("mdm.managed_label_prefixes", cfg["mdm"]["managed_label_prefixes"])
     return cfg
 
 

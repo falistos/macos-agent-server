@@ -11,9 +11,10 @@ Safety invariants:
     inherits a stale idle timestamp.
   - Combines native session-log mtime, controlling TTY activity, and CPU progress using
     `max(...)` so an old session log NEVER overrides a live terminal or active CPU.
+  - Keeps the process when a probe (`ps`, `lsof`) fails or times out.
   - Protects MCP / daemon subcommands (`mcp serve`, `mcp-server`, `opencode serve`,
-    `remote-control`, `app-server`), IDE/supervisor ancestors, and processes with active
-    children (including active interactive child shells).
+    `remote-control`, `app-server`), IDE/supervisor ancestors, and sessions running a tool.
+    Helpers started with the session (local MCP servers) only protect it while they use CPU.
   - Never kills tmux servers, never kills arbitrary `/tmp` processes, and never sends
     SIGHUP to parent shells.
   - GUI cleanup is strictly OPT-IN (empty lists by default) and guarded by console HID
@@ -22,6 +23,7 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import math
@@ -34,7 +36,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-DRY = "-n" in sys.argv[1:]
+DRY = False  # Set by main() from --dry-run.
+PROBE_TIMEOUT = 20
+HELPER_START_WINDOW = 60  # Seconds after session start in which children count as helpers.
 
 
 def _finite_float_env(name: str, default: float) -> float:
@@ -78,6 +82,8 @@ PROTECTED_CMD_FRAGMENTS = (
 
 def is_protected_command(command: str) -> bool:
     return any(frag in command for frag in PROTECTED_CMD_FRAGMENTS)
+
+
 PROTECTED_ANCESTORS = {
     "vscode-server", "cursor-server", "conductor", "superset", "crystal",
     "zed-remote-server", "t3code", "t3-code", "t3-service", "t3 code",
@@ -140,7 +146,7 @@ def processes() -> dict[int, tuple[int, str, str, float | None, str]]:
     env = {**os.environ, "LC_ALL": "C"}
     out = subprocess.run(
         ["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,tty=,time=,lstart=,command="],
-        capture_output=True, text=True, env=env,
+        capture_output=True, text=True, env=env, timeout=PROBE_TIMEOUT, check=True,
     ).stdout
     procs: dict[int, tuple[int, str, str, float | None, str]] = {}
     for line in out.splitlines():
@@ -205,10 +211,19 @@ def is_protected_chain(chain: list[str], protected: set[str] = PROTECTED_ANCESTO
     return False
 
 
+class ProbeError(Exception):
+    """A probe failed, so the process state is unknown and the process must be kept."""
+
+
 def lsof_names(pid: int, *args: str) -> list[str]:
-    r = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), *args, "-Fn"], capture_output=True, text=True)
+    try:
+        r = subprocess.run(
+            ["lsof", "-nP", "-a", "-p", str(pid), *args, "-Fn"], capture_output=True, text=True, timeout=PROBE_TIMEOUT
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ProbeError(f"lsof: {e}") from e
     if r.returncode != 0:
-        return []
+        raise ProbeError(f"lsof exited {r.returncode}")
     return [line[1:] for line in r.stdout.splitlines() if line.startswith("n")]
 
 
@@ -301,27 +316,46 @@ def combined_last_activity(native_ts: float | None, fallback_ts: float | None) -
     return max(signals) if signals else None
 
 
-def has_active_children(
-    pid: int,
-    procs: dict[int, tuple],
-    *,
-    now: float | None = None,
-    idle_hours: float = IDLE_HOURS,
-) -> bool:
-    """Return True if the agent has active tool/subcommand children OR an active interactive child shell."""
-    cur_now = now if now is not None else time.time()
-    children = [p for p, info in procs.items() if info[0] == pid]
-    while children:
-        p = children.pop()
-        info = procs[p]
-        child_tty, cmd = info[1], info[2]
-        if "shell-snapshots" in cmd or exe(cmd) not in SHELLS:
-            return True
-        tty_ts = tty_last_activity(child_tty)
-        if tty_ts is not None and (cur_now - tty_ts) < idle_hours * 3600:
-            return True
-        children += [c for c, cinfo in procs.items() if cinfo[0] == p]
-    return False
+def start_time(lstart: str) -> float | None:
+    try:
+        return datetime.strptime(lstart, "%a %b %d %H:%M:%S %Y").timestamp()
+    except ValueError:
+        return None
+
+
+def descendants(pid: int, procs: dict[int, tuple]) -> list[int]:
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        parent = pending.pop()
+        children = [p for p, info in procs.items() if info[0] == parent and p not in found]
+        found += children
+        pending += children
+    return found
+
+
+def children_last_activity(
+    pid: int, procs: dict[int, tuple], now: float, cpu_state: dict[str, dict[str, float]]
+) -> float | None:
+    """Return the latest activity among the session's descendants, or `now` while one of them is a running tool.
+
+    Shells and helpers started with the session (local MCP servers) live as long as it does, so they
+    count only through their own CPU or TTY activity. Any other child is a tool call in progress.
+    """
+    session_start = start_time(procs[pid][4])
+    latest: float | None = None
+    for child in descendants(pid, procs):
+        _, tty, command, cpu_sec, lstart = procs[child]
+        started = start_time(lstart)
+        is_shell = exe(command) in SHELLS and "shell-snapshots" not in command
+        is_helper = (
+            session_start is not None and started is not None and started - session_start <= HELPER_START_WINDOW
+        )
+        if not is_shell and not is_helper:
+            return now
+        last, _ = track_cpu_activity(child, cpu_sec, tty, now, cpu_state, lstart=lstart)
+        latest = combined_last_activity(latest, last)
+    return latest
 
 
 def age_hours(pid: int) -> float:
@@ -449,7 +483,11 @@ def close_idle_windows(console_idle_h: float) -> int:
     return closed
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    global DRY
+    parser = argparse.ArgumentParser(description="Stop idle AI coding CLI sessions.")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Print actions without stopping anything")
+    DRY = parser.parse_args(argv).dry_run
     procs = processes()
     now = time.time()
     state = load_state()
@@ -467,12 +505,20 @@ def main() -> None:
         chain = [procs[a][2] for a in ancestors(pid, procs) if a in procs]
         if is_protected_chain(chain) or any(is_agent(c) for c in chain):
             continue
-        if has_active_children(pid, procs, now=now):
+        children_ts = children_last_activity(pid, procs, now, cpu_state)
+        own_ts, first_seen = track_cpu_activity(pid, cpu_sec, tty, now, cpu_state, lstart=lstart)
+        if children_ts is not None:
+            # Remember tool activity, so a session does not look idle the moment its long tool call ends.
+            entry = cpu_state.get(cpu_state_key(pid, lstart))
+            if entry is not None:
+                entry["last_active"] = max(entry["last_active"], children_ts)
+        try:
+            native_ts = native_session_activity(pid, command)
+        except ProbeError as e:
+            log(f"kept pid {pid} {agent_name(command)}: {e}")
             kept += 1
             continue
-        native_ts = native_session_activity(pid, command)
-        fallback_ts, first_seen = track_cpu_activity(pid, cpu_sec, tty, now, cpu_state, lstart=lstart)
-        last = combined_last_activity(native_ts, fallback_ts)
+        last = combined_last_activity(native_ts, combined_last_activity(own_ts, children_ts))
         if last is None:
             kept += 1
             continue
@@ -481,13 +527,16 @@ def main() -> None:
             if DRY and first_seen:
                 log(
                     f"preview: pid {pid} {agent_name(command)} has no prior CPU baseline yet "
-                    f"(native_log={'yes' if native_ts else 'no'}; requires 2 runs to measure CPU stagnation)"
+                    f"(native_log={'yes' if native_ts else 'no'}; idle time is measured once the module is enabled)"
                 )
             continue
         # Never log full command arguments (may contain prompts or secrets).
         label = f"pid {pid} {agent_name(command)} (idle {idle_h:.1f}h)"
         if DRY:
             log(f"would stop {label}")
+        elif children_last_activity(pid, {**processes(), pid: procs[pid]}, now, dict(cpu_state)) == now:
+            log(f"kept {label}: a tool just started")
+            kept += 1
         elif stop(pid, expected_lstart=lstart):
             log(f"stopped {label}")
             stopped += 1

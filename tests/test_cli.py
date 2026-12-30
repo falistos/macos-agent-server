@@ -10,11 +10,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from macos_agent_server import bootstrap, config, inspect as host_inspect, mdm, modules, plists  # noqa: E402
+from macos_agent_server import backup, bootstrap, checks, config, inspect as host_inspect, mdm, modules, plists, system  # noqa: E402
 
 CLI_PATH = REPO_ROOT / "macos-agent-server"
 
@@ -25,8 +26,6 @@ class TestConfigAndSelection(unittest.TestCase):
         self.assertEqual(cfg["label_prefix"], "local.macos-agent-server")
         self.assertEqual(cfg["sysctl"]["somaxconn"], 2048)
         self.assertEqual(cfg["sysctl"]["launchd_maxfiles_soft"], 65536)
-        self.assertEqual(cfg["tidy"]["unquarantine_casks"], "off")
-        self.assertFalse(cfg["tidy"]["docker_builder_prune"])
         self.assertFalse(cfg["tidy"]["trim_all_user_logs"])
         self.assertEqual(cfg["reaper"]["ephemeral_gui_apps"], [])
         self.assertEqual(cfg["reaper"]["window_close_apps"], [])
@@ -61,10 +60,15 @@ class TestConfigAndSelection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 config.load_config(str(bad_prefix))
 
-            bad_unq = Path(tmp) / "bad_unq.json"
-            bad_unq.write_text(json.dumps({"tidy": {"unquarantine_casks": 123}}), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                config.load_config(str(bad_unq))
+    def test_cleanup_roots_must_be_a_list_of_specific_absolute_paths(self):
+        for bad in ("/Users/agent/Projects", ["/"], ["/Users"], [str(Path.home())], ["Projects"], ["/a/b/../c"], ["/a/b/c:/"], [""]):
+            cfg = config.load_config(None)
+            cfg["tidy"]["checkout_roots"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                config.validate_config(cfg)
+        cfg = config.load_config(None)
+        cfg["tidy"]["checkout_roots"] = ["/Users/agent/Projects", "~/workspace"]
+        config.validate_config(cfg)
 
     def test_disk_threshold_scaling(self):
         self.assertEqual(config.recommended_disk_thresholds(256), (40, 20))
@@ -74,11 +78,11 @@ class TestConfigAndSelection(unittest.TestCase):
     def test_module_selection_defaults_opt_in_and_errors(self):
         default = modules.select_modules(None, None)
         self.assertEqual(default, ["power", "sysctl", "spotlight", "ui", "git"])
-        for opt_in in ("bloat", "fseventsd", "tidy", "reaper", "pf", "ssh", "tmux"):
+        for opt_in in ("fseventsd", "tidy", "reaper", "pf", "ssh", "tmux"):
             self.assertNotIn(opt_in, default)
 
         with_maint = modules.select_modules(None, None, include_maintenance=True)
-        for mod in ("bloat", "fseventsd", "tidy", "reaper"):
+        for mod in ("fseventsd", "tidy", "reaper"):
             self.assertIn(mod, with_maint)
         for opt_in in ("pf", "ssh", "tmux"):
             self.assertNotIn(opt_in, with_maint)
@@ -217,7 +221,7 @@ class TestNetworkInspection(unittest.TestCase):
             "remote_access": {"ssh_enabled": True, "screen_sharing_enabled": True},
             "remote_management": {"ard_active": False, "legacy_vnc_enabled": False},
             "ssh_authorized_keys_count": 2,
-            "tailscale": {"active": True, "boot_daemon": "tailscaled", "key_expiry": None},
+            "tailscale": {"active": True, "boot_daemon": "tailscaled", "key_expiry": None, "key_expiry_known": True},
             "primary_network": {"interface": "en0", "type": "Ethernet"},
             "zshenv_has_homebrew": True,
             "displays": ["1920 x 1080"],
@@ -245,7 +249,7 @@ class TestRenderedArtifacts(unittest.TestCase):
         cfg = config.load_config(None)
         cfg["pf"]["rescue_lan_ip"] = "10.0.0.50"
         rules = plists.render_pf_anchor(cfg)
-        self.assertIn("pass in quick on en0 proto tcp from 10.0.0.50 to any port { 22, 5900 }", rules)
+        self.assertIn("pass in quick on en0 proto tcp from 10.0.0.50 to any port { 22, 5900 } no state", rules)
 
     def test_render_ssh_hardening(self):
         cfg = config.load_config(None)
@@ -281,7 +285,6 @@ class TestRenderedArtifacts(unittest.TestCase):
             plists.build_headless_boot_plist(cfg),
             plists.build_fseventsd_plist(cfg, str(support / "fseventsd-recycle")),
             plists.build_pf_plist(cfg, "/etc/pf.anchors/local.macos-agent-server.lan"),
-            plists.build_bloat_plist(cfg, "/Users/example/.local/bin/macos-agent-server-headless-harden"),
             plists.build_tidy_plist(cfg, "/Users/example/.local/bin/macos-agent-server-tidy", home),
             plists.build_reaper_plist(cfg, "/Users/example/.local/bin/macos-agent-server-reaper", home),
             plists.build_tmux_plist(cfg, home),
@@ -296,7 +299,7 @@ class TestRenderedArtifacts(unittest.TestCase):
         self.assertLess(sc_cmd.index("launchctl limit maxfiles"), sc_cmd.index("/usr/sbin/sysctl -w"))
 
         # tmux plist: Interactive, KeepAlive, raised SoftResourceLimits.NumberOfFiles
-        tmux_pl = generated[7]
+        tmux_pl = generated[6]
         self.assertEqual(tmux_pl["ProcessType"], "Interactive")
         self.assertIs(tmux_pl["KeepAlive"], True)
         self.assertEqual(tmux_pl["SoftResourceLimits"]["NumberOfFiles"], 1048576)
@@ -307,24 +310,22 @@ class TestRenderedArtifacts(unittest.TestCase):
         self.assertNotIn(" -E", pf_cmd)
 
         # Tidy & Reaper plists: RunAtLoad=False, ProcessType=Background, LowPriorityIO=True on tidy
+        self.assertIs(generated[4]["RunAtLoad"], False)
+        self.assertEqual(generated[4]["ProcessType"], "Background")
+        self.assertIs(generated[4]["LowPriorityIO"], True)
         self.assertIs(generated[5]["RunAtLoad"], False)
         self.assertEqual(generated[5]["ProcessType"], "Background")
-        self.assertIs(generated[5]["LowPriorityIO"], True)
-        self.assertIs(generated[6]["RunAtLoad"], False)
-        self.assertEqual(generated[6]["ProcessType"], "Background")
 
         # Tidy env passes UTF-8 locale, explicit "none" for empty root lists, and safe defaults
-        tidy_env = generated[5]["EnvironmentVariables"]
+        tidy_env = generated[4]["EnvironmentVariables"]
         self.assertEqual(tidy_env["LANG"], "en_US.UTF-8")
         self.assertEqual(tidy_env["AGENT_TIDY_SKIP_CLEANERS"], "cargo,gradle")
         self.assertEqual(tidy_env["AGENT_TIDY_CHECKOUTS"], "none")
         self.assertEqual(tidy_env["AGENT_TIDY_WORKTREES"], "none")
-        self.assertEqual(tidy_env["AGENT_TIDY_DOCKER_BUILDER_PRUNE"], "0")
         self.assertEqual(tidy_env["AGENT_TIDY_TRIM_ALL_LOGS"], "0")
-        self.assertEqual(tidy_env["AGENT_TIDY_UNQUARANTINE_CASKS"], "off")
 
         # Reaper env
-        reaper_env = generated[6]["EnvironmentVariables"]
+        reaper_env = generated[5]["EnvironmentVariables"]
         self.assertEqual(reaper_env["AGENT_REAPER_KEEP_GUI_APPS"], "Safari")
         self.assertNotIn("AGENT_REAPER_EPHEMERAL_GUI_APPS", reaper_env)
         cfg["reaper"]["ephemeral_gui_apps"] = ["Preview"]
@@ -453,121 +454,27 @@ class TestRenderedArtifacts(unittest.TestCase):
         with self.assertRaises(ValueError):
             modules.apply_ssh(cfg, dry_run=True)
 
-    def test_uninstall_never_uses_rm_rf_and_surfaces_restore_errors(self):
-        from unittest import mock
+    def test_uninstall_reports_services_that_stay_loaded(self):
+        failed = subprocess.CompletedProcess([], 1, "", "boom")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(modules.Path, "home", return_value=Path(tmp)), mock.patch.object(
+            modules, "run_cmd", return_value=failed
+        ), mock.patch.object(modules, "_out", return_value=(0, "loaded")), mock.patch.object(
+            modules, "tmux_sessions_active", return_value=False
+        ), mock.patch.object(modules.time, "sleep"):
+            errors = modules.uninstall_all(config.load_config(None), dry_run=False)
+        for label in ("sysctl", "headless-boot", "fseventsd-recycle", "pf", "agent-tidy", "agent-reaper", "tmux"):
+            self.assertTrue(any(f".{label} is still loaded" in e for e in errors), label)
 
-        cfg = config.load_config(None)
-        cfg["label_prefix"] = "ExampleVendor"
-        recorded: list[list[str]] = []
-
-        def fake_run(args, *, sudo=False, dry_run=False, check=False):
-            recorded.append(list(args))
-            return subprocess.CompletedProcess(args, 0, "", "")
-
-        with mock.patch.object(modules, "run_cmd", side_effect=fake_run):
-            modules.uninstall_all(cfg, dry_run=True, re_enable_spotlight=False, restore_backup=False)
-        for cmd in recorded:
-            self.assertNotEqual(cmd[:2], ["rm", "-rf"], f"rm -rf must never be used: {cmd}")
-        self.assertTrue(
-            any(cmd == ["rm", "-f", "/Library/Application Support/ExampleVendor/fseventsd-recycle"] for cmd in recorded)
-        )
-        self.assertTrue(
-            any(cmd == ["rmdir", "/Library/Application Support/ExampleVendor"] for cmd in recorded)
-        )
-
-        # Simulate failing restore commands -> uninstall_all MUST report non-empty errors
-        def failing_run(args, *, sudo=False, dry_run=False, check=False):
-            return subprocess.CompletedProcess(args, 1, "", "simulated failure")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bfile = Path(tmp) / "backup.json"
-            bfile.write_text(
-                json.dumps({"applied_modules": ["power", "bloat"], "pmset_profiles": {"ac": {"sleep": "1"}}}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(modules, "backup_path", return_value=bfile), mock.patch.object(
-                modules, "run_cmd", side_effect=failing_run
-            ):
-                errs = modules.uninstall_all(cfg, dry_run=False, re_enable_spotlight=False, restore_backup=True)
-            self.assertGreater(len(errs), 0)
-            # Backup must NOT be deleted when restore had errors
-            self.assertTrue(bfile.exists())
-
-    def test_uninstall_restore_normalizes_bools_scopes_modules_and_checks_unset_errors(self):
-        from unittest import mock
-
-        cfg = config.load_config(None)
-        recorded: list[list[str]] = []
-
-        def ok_run(args, *, sudo=False, dry_run=False, check=False):
-            recorded.append(list(args))
-            return subprocess.CompletedProcess(args, 0, "", "")
-
-        # 1. Backup with ONLY `ui` applied: bool "1"/"0" MUST normalize to "true"/"false", and pmset/bloat/git untouched
-        with tempfile.TemporaryDirectory() as tmp:
-            bfile = Path(tmp) / "backup.json"
-            bfile.write_text(
-                json.dumps({
-                    "applied_modules": ["ui"],
-                    "pmset_profiles": {"ac": {"sleep": "1"}},
-                    "git": {"core.fsmonitor": None},
-                    "ui": [
-                        {"domain": "NSGlobalDomain", "key": "NSAutomaticWindowAnimationsEnabled", "type": "bool", "current_host": False, "existed": True, "value": "1"},
-                        {"domain": "com.apple.finder", "key": "DisableAllAnimations", "type": "bool", "current_host": False, "existed": True, "value": "0"},
-                    ],
-                }),
-                encoding="utf-8",
-            )
-            with mock.patch.object(modules, "backup_path", return_value=bfile), mock.patch.object(
-                modules, "run_cmd", side_effect=ok_run
-            ), mock.patch.object(modules, "_tmux_has_active_sessions", return_value=False):
-                errs = modules.uninstall_all(cfg, dry_run=False, re_enable_spotlight=False, restore_backup=True)
-            self.assertEqual(errs, [])
-            self.assertIn(
-                ["/usr/bin/defaults", "write", "NSGlobalDomain", "NSAutomaticWindowAnimationsEnabled", "-bool", "true"],
-                recorded,
-            )
-            self.assertIn(
-                ["/usr/bin/defaults", "write", "com.apple.finder", "DisableAllAnimations", "-bool", "false"],
-                recorded,
-            )
-            self.assertFalse(any(cmd[0] == "/usr/bin/pmset" for cmd in recorded))
-            self.assertFalse(any(cmd[:2] == ["/bin/launchctl", "enable"] for cmd in recorded))
-            self.assertFalse(any(cmd[0] == "git" for cmd in recorded))
-
-        # 2. Missing backup -> must NOT re-enable 24 Apple bloat agents
-        recorded.clear()
-        with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "does-not-exist.json"
-            with mock.patch.object(modules, "backup_path", return_value=missing), mock.patch.object(
-                modules, "run_cmd", side_effect=ok_run
-            ), mock.patch.object(modules, "_tmux_has_active_sessions", return_value=False):
-                errs = modules.uninstall_all(cfg, dry_run=False, re_enable_spotlight=False, restore_backup=True)
-            self.assertEqual(errs, [])
-            self.assertFalse(any(cmd[:2] == ["/bin/launchctl", "enable"] for cmd in recorded))
-
-        # 3. Failing `git --unset` (rc=1, not 5) must surface error and preserve backup
-        def git_fail_run(args, *, sudo=False, dry_run=False, check=False):
-            if args[:3] == ["git", "config", "--global"]:
-                return subprocess.CompletedProcess(args, 1, "", "permission denied")
-            return subprocess.CompletedProcess(args, 0, "", "")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bfile = Path(tmp) / "backup.json"
-            bfile.write_text(
-                json.dumps({"applied_modules": ["git"], "git": {"core.fsmonitor": None}}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(modules, "backup_path", return_value=bfile), mock.patch.object(
-                modules, "run_cmd", side_effect=git_fail_run
-            ), mock.patch.object(modules, "_tmux_has_active_sessions", return_value=False):
-                errs = modules.uninstall_all(cfg, dry_run=False, re_enable_spotlight=False, restore_backup=True)
-            self.assertTrue(any("git" in e for e in errs))
-            self.assertTrue(bfile.exists())
+    def test_uninstall_keeps_tmux_running_when_sessions_are_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(modules.Path, "home", return_value=Path(tmp)), mock.patch.object(
+            modules, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ) as run, mock.patch.object(modules, "_out", return_value=(0, "loaded")), mock.patch.object(
+            modules, "tmux_sessions_active", return_value=None
+        ), mock.patch.object(modules.time, "sleep"):
+            modules.uninstall_all(config.load_config(None), dry_run=False)
+        self.assertFalse(any(c.args[0][1:2] == ["bootout"] and c.args[0][2].endswith(".tmux") for c in run.call_args_list))
 
     def test_apply_tmux_preserves_live_sessions_and_check_tmux_requires_running(self):
-        from unittest import mock
-
         cfg = config.load_config(None)
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
@@ -591,115 +498,92 @@ class TestRenderedArtifacts(unittest.TestCase):
             with mock.patch.object(modules.Path, "home", return_value=fake_home), mock.patch.object(
                 modules.shutil, "which", return_value="/opt/homebrew/bin/tmux"
             ), mock.patch.object(modules, "_out", return_value=(0, "state = running")), mock.patch.object(
-                modules, "_tmux_has_active_sessions", return_value=True
+                modules, "tmux_sessions_active", return_value=True
             ), mock.patch.object(modules, "bootstrap_agent") as mock_boot:
                 modules.apply_tmux(cfg2, dry_run=False)
                 mock_boot.assert_not_called()
             self.assertEqual(plistlib.loads(pdest.read_bytes())["SoftResourceLimits"]["NumberOfFiles"], 2097152)
 
         # check_tmux rejects loaded-but-not-running service
-        from macos_agent_server import checks as mas_checks
-
-        with mock.patch.object(mas_checks, "cmd_out", return_value=(0, "state = not running\nlast exit code = 0\n")):
-            res = mas_checks.check_tmux(cfg)
+        with mock.patch.object(checks, "cmd_out", return_value=(0, "state = not running\nlast exit code = 0\n")):
+            res = checks.check_tmux(cfg)
             self.assertFalse(res[0][1])
-        with mock.patch.object(mas_checks, "cmd_out", return_value=(0, "state = running\npid = 4242\n")):
-            res = mas_checks.check_tmux(cfg)
+        with mock.patch.object(checks, "cmd_out", return_value=(0, "state = running\npid = 4242\n")):
+            res = checks.check_tmux(cfg)
             self.assertTrue(res[0][1])
 
-    def test_pf_rollback_executes_even_when_pty_closes_with_eio(self):
-        import errno
-        from unittest import mock
-
+    def _apply_pf(self, *, confirm, daemon_error=None, env=None):
         cfg = config.load_config(None)
         cfg["pf"]["rescue_lan_ip"] = "192.168.1.50"
-        rollback_cmds: list[list[str]] = []
+        commands: list[list[str]] = []
 
         def fake_run(args, *, sudo=False, dry_run=False, check=False):
-            rollback_cmds.append(list(args))
+            commands.append(list(args))
             return subprocess.CompletedProcess(args, 0, "", "")
 
-        # Simulate closed PTY immediately after daemon load: even the FIRST print() raises OSError(EIO)
-        fake_stdin = mock.MagicMock()
-        fake_stdin.isatty.return_value = True
-        fake_stdin.readline.return_value = ""
+        stdin = mock.MagicMock()
+        stdin.isatty.return_value = True
         with mock.patch.object(modules, "install_file"), mock.patch.object(
-            modules, "bootstrap_daemon"
+            modules, "bootstrap_daemon", side_effect=daemon_error
         ), mock.patch.object(modules, "run_cmd", side_effect=fake_run), mock.patch.object(
-            modules.select, "select", return_value=([fake_stdin], [], [])
-        ), mock.patch.object(
-            modules.sys, "stdin", fake_stdin
-        ), mock.patch(
-            "builtins.print", side_effect=OSError(errno.EIO, "Input/output error")
-        ):
-            with self.assertRaises(RuntimeError):
+            modules, "_confirm_within", return_value=confirm
+        ), mock.patch.object(modules.sys, "stdin", stdin), mock.patch.dict(os.environ, env or {"SSH_CLIENT": ""}):
+            try:
                 modules.apply_pf(cfg, dry_run=False, rollback_seconds=10)
+                error = None
+            except RuntimeError as e:
+                error = str(e)
+        return commands, error
 
-        self.assertTrue(any(cmd[:2] == ["/sbin/pfctl", "-a"] and "-F" in cmd for cmd in rollback_cmds))
-        self.assertTrue(any(cmd[:2] == ["launchctl", "bootout"] for cmd in rollback_cmds))
-        self.assertTrue(any(cmd[:2] == ["rm", "-f"] for cmd in rollback_cmds))
+    def test_pf_rollback_stays_armed_until_confirmed(self):
+        def disarmed(commands):
+            return any(c[:2] == ["rm", "-f"] and c[2].endswith(".pending") for c in commands)
 
-        # CLI top-level error handler must also survive OSError(EIO) on stderr
-        from macos_agent_server import cli as mas_cli
+        commands, error = self._apply_pf(confirm=False)
+        watchdog = next(i for i, c in enumerate(commands) if "nohup" in c[-1])
+        self.assertIn("pfctl", commands[watchdog][-1])
+        self.assertEqual(commands[watchdog - 1][0], "touch")
+        self.assertIn("Not confirmed", error)
+        self.assertFalse(disarmed(commands))
 
-        with mock.patch.object(mas_cli, "_run_cli", side_effect=RuntimeError("rolled back")), mock.patch(
-            "builtins.print", side_effect=OSError(errno.EIO, "Input/output error")
-        ):
-            self.assertEqual(mas_cli.main(["apply"]), 2)
+        commands, error = self._apply_pf(confirm=True)
+        self.assertIsNone(error)
+        self.assertTrue(disarmed(commands))
 
-    def test_tmux_has_active_sessions_ignores_outer_tmux_env_and_empty_output(self):
-        from unittest import mock
+    def test_pf_rolls_back_at_once_when_the_daemon_fails(self):
+        commands, error = self._apply_pf(confirm=True, daemon_error=RuntimeError("bootstrap failed"))
+        self.assertIn("bootstrap failed", error)
+        self.assertIn("-F all", commands[-1][-1])
 
-        seen_envs: list[dict[str, str] | None] = []
+    def test_pf_refuses_to_cut_the_current_lan_session(self):
+        commands, error = self._apply_pf(confirm=True, env={"SSH_CLIENT": "192.168.1.77 50000 22"})
+        self.assertIn("would be cut", error)
+        self.assertEqual(commands, [])
+        _, error = self._apply_pf(confirm=True, env={"SSH_CLIENT": "192.168.1.50 50000 22"})
+        self.assertIsNone(error)
 
-        def fake_out(args, *, env=None):
-            seen_envs.append(env)
-            return 0, ""
-
-        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-other/sock,123,0"}), mock.patch.object(
-            modules, "_out_with_env", side_effect=fake_out
-        ):
-            # Empty stdout even with rc=0 -> no active sessions
-            self.assertFalse(modules._tmux_has_active_sessions("/opt/homebrew/bin/tmux"))
-            self.assertIsNotNone(seen_envs[-1])
-            self.assertNotIn("TMUX", seen_envs[-1])
-
-        with mock.patch.object(modules, "_out_with_env", return_value=(0, "main: 1 windows (created Sat)")):
-            self.assertTrue(modules._tmux_has_active_sessions("/opt/homebrew/bin/tmux"))
-
-    def test_legacy_backup_without_applied_modules_skips_bloat_and_defaults_read_error_preserves_backup(self):
-        from unittest import mock
-
-        cfg = config.load_config(None)
-        recorded: list[list[str]] = []
-
-        def fail_delete(args, *, sudo=False, dry_run=False, check=False):
-            recorded.append(list(args))
-            if len(args) >= 2 and args[1] == "delete":
-                return subprocess.CompletedProcess(args, 1, "", "permission denied")
-            return subprocess.CompletedProcess(args, 0, "", "")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bfile = Path(tmp) / "legacy.json"
-            bfile.write_text(
-                json.dumps({
-                    "ui": [
-                        {"domain": "com.apple.finder", "key": "DisableAllAnimations", "type": "bool", "current_host": False, "existed": False, "value": None}
-                    ]
-                }),
-                encoding="utf-8",
-            )
-            with mock.patch.object(modules, "backup_path", return_value=bfile), mock.patch.object(
-                modules, "run_cmd", side_effect=fail_delete
-            ), mock.patch.object(
-                modules, "_out", return_value=(1, "cfprefsd error")
-            ), mock.patch.object(
-                modules, "_tmux_has_active_sessions", return_value=False
+    def test_tmux_sessions_active_has_an_unknown_state(self):
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-other/sock,123,0"}), mock.patch.object(system, "cmd_out") as out:
+            for result, expected in (
+                ((0, "main: 1 windows"), True),
+                ((0, ""), False),
+                ((1, "no server running on /tmp/tmux-501/default"), False),
+                ((1, "command timed out"), None),
             ):
-                errs = modules.uninstall_all(cfg, dry_run=False, re_enable_spotlight=False, restore_backup=True)
-            self.assertFalse(any(cmd[:2] == ["/bin/launchctl", "enable"] for cmd in recorded))
-            self.assertTrue(any("DisableAllAnimations" in e for e in errs))
-            self.assertTrue(bfile.exists())
+                out.return_value = result
+                self.assertIs(system.tmux_sessions_active("/opt/homebrew/bin/tmux"), expected)
+                self.assertNotIn("TMUX", out.call_args.kwargs["env"])
+
+    def test_check_ssh_requires_every_directive(self):
+        good = "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\npubkeyauthentication yes"
+        for result, ok in (
+            ((0, good), True),
+            ((0, good.replace("kbdinteractiveauthentication no", "kbdinteractiveauthentication yes")), False),
+            ((0, good.replace("pubkeyauthentication yes", "pubkeyauthentication no")), False),
+            ((1, "sudo: a password is required"), False),
+        ):
+            with mock.patch.object(checks, "cmd_out", return_value=result):
+                self.assertIs(checks.check_ssh(config.load_config(None))[-1][1], ok)
 
     def test_server_quiet_profile_structure(self):
         profile = mdm.build_server_quiet_profile(
@@ -761,8 +645,6 @@ class TestCLISubprocess(unittest.TestCase):
             parsed = json.loads(out_cfg.read_text(encoding="utf-8"))
             self.assertIn("tidy", parsed)
             self.assertIn("reaper", parsed)
-            self.assertEqual(parsed["tidy"]["unquarantine_casks"], "off")
-            self.assertFalse(parsed["tidy"]["docker_builder_prune"])
 
     def test_dry_run_and_read_only_cli_commands(self):
         for args in (
@@ -774,7 +656,7 @@ class TestCLISubprocess(unittest.TestCase):
                 "--ethernet-first", "--disable-screen-lock", "--auto-login", "--disable-filevault",
             ],
             ["apply", "--dry-run", "--include-maintenance", "--include-pf", "--include-ssh", "--include-tmux", "--config", str(REPO_ROOT / "config.example.json")],
-            ["uninstall", "--dry-run", "--restore", "--re-enable-spotlight"],
+            ["uninstall", "--dry-run", "--restore"],
         ):
             res = subprocess.run([sys.executable, str(CLI_PATH), *args], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"failed {args}: {res.stderr}")
@@ -858,6 +740,63 @@ class TestCLISubprocess(unittest.TestCase):
                 for p in (pppc, quiet):
                     lint = subprocess.run(["plutil", "-lint", str(p)], capture_output=True, text=True)
                     self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+
+class TestBackup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "backup.json"
+        patcher = mock.patch.object(backup, "backup_path", return_value=self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cfg = config.load_config(None)
+
+    def test_each_module_is_captured_once_when_first_applied(self):
+        with mock.patch.dict(backup.CAPTURE, {"ui": lambda: [], "git": lambda: {"core.fsmonitor": "true"}}):
+            backup.save_backup(self.cfg, ["ui"], dry_run=False)
+            self.assertNotIn("git", backup.load_backup(self.path))
+            backup.save_backup(self.cfg, ["git"], dry_run=False)
+        with mock.patch.dict(backup.CAPTURE, {"git": lambda: {"core.fsmonitor": "false"}}):
+            backup.save_backup(self.cfg, ["git"], dry_run=False)
+        self.assertEqual(backup.load_backup(self.path)["git"], {"core.fsmonitor": "true"})
+
+    def test_corrupt_backup_blocks_apply_and_is_kept(self):
+        self.path.write_text("{", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            backup.save_backup(self.cfg, ["git"], dry_run=False)
+        self.assertEqual(len(backup.restore_backup(self.cfg, dry_run=False)), 1)
+        self.assertTrue(self.path.exists())
+
+    def test_restore_commands_cover_every_power_source_and_unset_keys(self):
+        profiles = backup.parse_pmset_custom("Battery Power:\n sleep 1\nAC Power:\n sleep 0\n womp 1\nUPS Power:\n sleep 5\n")
+        self.assertEqual(profiles, {"-b": {"sleep": "1"}, "-c": {"sleep": "0", "womp": "1"}, "-u": {"sleep": "5"}})
+        commands = [c for c, _ in backup.restore_commands({
+            "power": {"pmset": profiles, "restart_on_freeze": False, "software_update": {"AutomaticDownload": "1", "ConfigDataInstall": None}},
+            "spotlight": {"indexing": True},
+            "ui": [{"domain": "d", "key": "k", "type": "bool", "current_host": True, "value": "0"}],
+            "git": {"core.fsmonitor": None},
+        })]
+        plist = system.SOFTWARE_UPDATE_PLIST
+        for expected in (
+            ["/usr/bin/pmset", "-u", "sleep", "5"],
+            ["/usr/sbin/systemsetup", "-setrestartfreeze", "off"],
+            ["/usr/bin/defaults", "write", plist, "AutomaticDownload", "-bool", "true"],
+            ["/usr/bin/defaults", "delete", plist, "ConfigDataInstall"],
+            ["/usr/bin/mdutil", "-a", "-i", "on"],
+            ["/usr/bin/defaults", "-currentHost", "write", "d", "k", "-bool", "false"],
+            ["git", "config", "--global", "--unset", "core.fsmonitor"],
+        ):
+            self.assertIn(expected, commands)
+
+    def test_failed_restore_keeps_the_backup_but_an_absent_key_is_fine(self):
+        self.path.write_text(json.dumps({"modules": {"git": {"core.fsmonitor": None}}}), encoding="utf-8")
+        with mock.patch.object(backup, "run_cmd", return_value=subprocess.CompletedProcess([], 1, "", "permission denied")):
+            self.assertEqual(len(backup.restore_backup(self.cfg, dry_run=False)), 1)
+        self.assertTrue(self.path.exists())
+        with mock.patch.object(backup, "run_cmd", return_value=subprocess.CompletedProcess([], 5, "", "")):
+            self.assertEqual(backup.restore_backup(self.cfg, dry_run=False), [])
+        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":

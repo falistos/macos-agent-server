@@ -29,7 +29,8 @@ def render_pf_anchor(cfg: dict[str, Any]) -> str:
     ]
     for iface in ifaces:
         if rescue:
-            lines.append(f"pass in quick on {iface} proto tcp from {rescue} to any port {port_expr}")
+            # `no state` also matches connections opened before the rules, so the current session survives.
+            lines.append(f"pass in quick on {iface} proto tcp from {rescue} to any port {port_expr} no state")
         lines.append(f"block drop in quick on {iface} proto tcp from any to any port {port_expr}")
     return "\n".join(lines) + "\n"
 
@@ -80,10 +81,8 @@ def build_headless_boot_plist(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "Label": f"{prefix}.headless-boot",
         "ProgramArguments": [
-            "/bin/sh",
-            "-c",
-            "/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; "
-            "/usr/bin/mdutil -X /System/Volumes/Data >/dev/null 2>&1 || true",
+            # Never add `mdutil -X`: it also erases the "disabled" setting, so indexing returns after a reboot.
+            "/usr/bin/mdutil", "-a", "-i", "off",
         ],
         "RunAtLoad": True,
     }
@@ -114,16 +113,6 @@ def build_pf_plist(cfg: dict[str, Any], anchor_file: str) -> dict[str, Any]:
     }
 
 
-def build_bloat_plist(cfg: dict[str, Any], script_path: str) -> dict[str, Any]:
-    prefix = validate_label_prefix(cfg["label_prefix"])
-    return {
-        "Label": f"{prefix}.headless-harden",
-        "ProgramArguments": [script_path],
-        "RunAtLoad": True,
-        "ProcessType": "Background",
-    }
-
-
 def tidy_env(cfg: dict[str, Any]) -> dict[str, str]:
     tidy = cfg["tidy"]
     env: dict[str, str] = {
@@ -133,7 +122,6 @@ def tidy_env(cfg: dict[str, Any]) -> dict[str, str]:
         "AGENT_TIDY_LOW_GB": str(tidy["low_gb"]),
         "AGENT_TIDY_ALERT_GB": str(tidy["alert_gb"]),
         "AGENT_TIDY_LOG_MAX_MB": str(tidy["log_max_mb"]),
-        "AGENT_TIDY_DOCKER_BUILDER_PRUNE": "1" if tidy.get("docker_builder_prune") else "0",
         "AGENT_TIDY_TRIM_ALL_LOGS": "1" if tidy.get("trim_all_user_logs") else "0",
     }
     if str(tidy.get("ntfy_url", "")).strip():
@@ -144,8 +132,6 @@ def tidy_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["AGENT_TIDY_CHECKOUTS"] = (
         ":".join(str(p) for p in tidy["checkout_roots"]) if tidy.get("checkout_roots") else "none"
     )
-    casks = tidy.get("unquarantine_casks", "off")
-    env["AGENT_TIDY_UNQUARANTINE_CASKS"] = ",".join(str(c) for c in casks) if isinstance(casks, list) else str(casks)
     if tidy.get("skip_cleaners"):
         env["AGENT_TIDY_SKIP_CLEANERS"] = ",".join(str(c) for c in tidy["skip_cleaners"])
     return env
@@ -214,7 +200,7 @@ def build_tmux_plist(cfg: dict[str, Any], home: Path) -> dict[str, Any]:
         "ProgramArguments": [
             "/bin/sh",
             "-c",
-            'while tmux -N display-message -p "" >/dev/null 2>&1; do sleep 2; done; exec tmux -D',
+            'while tmux -N display-message -p "" >/dev/null 2>&1; do sleep 30; done; exec tmux -D',
         ],
         "EnvironmentVariables": {
             "PATH": f"{home / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",

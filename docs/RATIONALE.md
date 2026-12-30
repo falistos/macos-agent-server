@@ -13,21 +13,20 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 3. [`spotlight` — Persistent Spotlight Disable](#spotlight)
 4. [`ui` — Deterministic Headless GUI & Screensaver (`-currentHost`)](#ui)
 5. [`git` — Global Settings for Parallel Agent Worktrees](#git)
-6. [`bloat` (Opt-in) — Consumer, Photos & Apple Intelligence Daemons](#bloat)
-7. [`fseventsd` (Opt-in) — Two-Strike Physical Footprint Watchdog](#fseventsd)
-8. [`tidy` (Opt-in) — Threshold-Driven Disk, Cache & Log Janitor](#tidy)
-9. [`reaper` (Opt-in) — Idle AI CLIs & Optional GUI Cleanup](#reaper)
-10. [`pf` (Opt-in) — LAN Admin Port Blocking via Apple PF Anchor](#pf)
-11. [`ssh` (Opt-in) — Key-Only SSH Hardening Drop-In](#ssh)
-12. [`tmux` (Opt-in) — LaunchAgent-Owned Persistent tmux Server](#tmux)
-13. [`mdm` — Least-Privilege PPPC, Managed Login Items & Quiet Notifications](#mdm)
-14. [Host Readiness Diagnostics (`inspect`)](#inspect)
+6. [`fseventsd` (Opt-in) — Two-Strike Physical Footprint Watchdog](#fseventsd)
+7. [`tidy` (Opt-in) — Threshold-Driven Disk, Cache & Log Janitor](#tidy)
+8. [`reaper` (Opt-in) — Idle AI CLIs & Optional GUI Cleanup](#reaper)
+9. [`pf` (Opt-in) — LAN Admin Port Blocking via Apple PF Anchor](#pf)
+10. [`ssh` (Opt-in) — Key-Only SSH Hardening Drop-In](#ssh)
+11. [`tmux` (Opt-in) — LaunchAgent-Owned Persistent tmux Server](#tmux)
+12. [`mdm` — Least-Privilege PPPC, Managed Login Items & Quiet Notifications](#mdm)
+L. [Tested and Left Out](#not-included)
 
 ---
 
 ## <a id="power"></a>1. `power` — 24/7 Uptime, Crash Recovery & SoftwareUpdate
 
-**Default module (sudo).**
+**Default module (sudo).** On a laptop it changes the AC profile only (`pmset -c`), so the Mac still sleeps on battery.
 
 | Setting | Value | Why it exists / trade-off |
 | --- | --- | --- |
@@ -40,12 +39,11 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 | `pmset -a autorestart 1` | `1` | Powers the Mac back on automatically after a mains power outage. |
 | `pmset -a tcpkeepalive 1` | `1` | Keeps TCP keepalives active for Tailscale/SSH tunnels. |
 | `pmset -a ttyskeepawake 1` | `1` | Prevents sleep while a remote SSH TTY is open. |
-| `systemsetup -setrestartpowerfailure on` | `on` | Parity with `autorestart 1` for power-loss recovery. |
 | `systemsetup -setrestartfreeze on` | `on` | Reboots the Mac automatically if the OS freezes. |
 | `SoftwareUpdate AutomaticDownload` / `AutomaticallyInstallMacOSUpdates` | `false` | Stops multi-GB macOS upgrades and surprise overnight reboots. **Trade-off:** security fixes shipped inside point macOS releases wait for manual installation (`softwareupdate -i -a`). |
 | `SoftwareUpdate CriticalUpdateInstall` / `ConfigDataInstall` | `true` | Keeps XProtect and Apple system data files updated automatically. |
 
-**Revert:** `./macos-agent-server uninstall --restore` (restores pre-apply `pmset` and `SoftwareUpdate` backup).
+**Revert:** `./macos-agent-server uninstall --restore`.
 
 ---
 
@@ -66,18 +64,15 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 
 ## <a id="spotlight"></a>3. `spotlight` — Persistent Spotlight Disable
 
-**Default module (sudo).** Installs `/Library/LaunchDaemons/<prefix>.headless-boot.plist` (`RunAtLoad: true`):
+**Default module (sudo).** Runs `mdutil -a -i off` now and at every boot, through `/Library/LaunchDaemons/<prefix>.headless-boot.plist`. This keeps `mds_stores` from indexing temporary agent worktrees.
 
-```sh
-/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true
-/usr/bin/mdutil -X /System/Volumes/Data >/dev/null 2>&1 || true
-```
+**Why at every boot?** The setting survives a reboot on its own (tested on macOS 27.3). The daemon covers volumes added later and macOS updates that turn indexing back on.
 
-**Why at every boot?** On recent macOS releases (observed on macOS 27), a one-shot `mdutil -a -i off` does not survive reboot — `/System/Volumes/Data` silently re-enables indexing after restart. Re-applying it at boot prevents `mds_stores` from indexing ephemeral agent worktrees.
+**Why no `mdutil -X`?** It erases the index together with the "disabled" setting, so indexing comes back after the next reboot (tested on macOS 27.3).
 
 **Trade-off:** Disables Spotlight indexing on all mounted volumes. Skip with `--skip spotlight` if you rely on Spotlight GUI search.
 
-**Revert:** `./macos-agent-server uninstall --re-enable-spotlight`.
+**Revert:** `./macos-agent-server uninstall --restore`.
 
 ---
 
@@ -103,19 +98,7 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 
 ---
 
-## <a id="bloat"></a>6. `bloat` (Opt-in) — Consumer, Photos & Apple Intelligence Daemons
-
-**Opt-in module (user, requires active `gui/<uid>` session).** Installs `~/.local/bin/<prefix>-headless-harden` + `RunAtLoad` LaunchAgent.
-
-Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and Apple Intelligence user agents (`photoanalysisd`, `mediaanalysisd`, `cloudphotod`, `photolibraryd`, `parsecd`, `parsec-fbf`, `suggestd`, `intelligenceplatformd`, `intelligencetasksd`, `intelligenceflowd`, `intelligencecontextd`, `knowledgeconstructiond`, `spotlightknowledged`, `hybridsearchd`, `peopled`, `ap.promotedcontentd`, `tipsd`, `triald`, `duetexpertd`, `gamed`, `ScreenTimeAgent`, `Siri.agent`, `assistantd`, `siriknowledged`) at every login because recent macOS releases reset SIP-protected disable overrides on reboot.
-
-**Why opt-in?** It disrupts Photos, iCloud Photos sync, Siri, and Screen Time if you also use this Mac as a personal desktop.
-
-**Revert:** `./macos-agent-server uninstall --restore` (re-enables all 24 agents via `launchctl enable` when `bloat` was applied).
-
----
-
-## <a id="fseventsd"></a>7. `fseventsd` (Opt-in) — Two-Strike Physical Footprint Watchdog
+## <a id="fseventsd"></a>6. `fseventsd` (Opt-in) — Two-Strike Physical Footprint Watchdog
 
 **Opt-in module (sudo).** Installs `/Library/Application Support/<prefix>/fseventsd-recycle` (`root:wheel`, `0755` — **never** under user-writable `/usr/local/bin`) and a root LaunchDaemon running every 15 minutes.
 
@@ -126,28 +109,34 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 
 ---
 
-## <a id="tidy"></a>8. `tidy` (Opt-in) — Threshold-Driven Disk, Cache & Log Janitor
+## <a id="tidy"></a>7. `tidy` (Opt-in) — Threshold-Driven Disk, Cache & Log Janitor
 
 **Opt-in module (user, requires `gui/<uid>` session). Always run `./macos-agent-server preview` before enabling.**
 
-### Strict non-deletion guarantees
-1. **Fail-safe `lsof`:** if `lsof` fails or times out, all open-file-dependent steps (`tidy_tmp`, `tidy_artifacts`, `stop_idle_fsmonitors`, `chrome-clone`) abort cleanly instead of assuming nothing is open.
-2. **Unbounded git protection in `/tmp` & `$TMPDIR`:** non-git temp entries owned by your UID are pruned after **24 hours** of inactivity (**3 hours** under disk pressure). Any directory containing a `.git` repository (or a bare repo / raw `.git` directory copy) with no network remote, commits not pushed to a network remote on any branch, stashed work, dirty/untracked/skip-worktree files, sensitive `.env*` files, or a failing git command is kept **indefinitely** (no 7-day expiry).
-3. **Explicit `git check-ignore` for worktree build dirs:** a directory in a worktree is only eligible if `git ls-files` succeeds and is empty, `git check-ignore -q` returns `0`, and it contains no nested git repo, mount point, or `.env*` file. An untracked, unignored `build/release.sh` or `target/.env` is never removed.
-4. **Docker containers and volumes are NEVER pruned (Podman excluded):** `docker_builder_prune` is `false` by default; when explicitly enabled, it prunes **only** the Docker build cache, **only** under disk pressure, and **only** after verifying the active Docker endpoint is a local `unix://` socket (`docker context inspect`). Podman is excluded because `podman builder prune -af` aliases `image prune -af`.
-5. **Bounded EOF log trimming:** reads from EOF in 64 KiB chunks (capped at 4 MiB RAM) and rewrites in-place so `launchd` file descriptors stay valid. By default trims only `macos-agent-server-*.log` (`trim_all_user_logs: false`).
-6. **Homebrew CLI cask unquarantine is OFF by default** (`unquarantine_casks: "off"`). Set `"auto"` or an explicit list only if you hit headless Gatekeeper stalls on Homebrew CLI casks.
-7. **Privacy note for `ntfy_url`:** low-disk alerts send the hostname and the 8 largest `~/` directory names/sizes to your configured URL — use a private authenticated topic.
+### What it never removes
+1. **Anything `lsof` cannot vouch for:** each step takes a fresh snapshot of open files, and does nothing when `lsof` fails or times out.
+2. **Local work in `/tmp` and `$TMPDIR`:** your other temp entries are pruned after **24 hours** without a change (**3 hours** under disk pressure). A directory is kept, whatever its age, when it holds an `.env*` file or a git repository with:
+   - no network remote, or commits not pushed to one;
+   - stashed, modified, untracked, or hidden (`skip-worktree`) files;
+   - git-ignored files outside known build and cache directories, such as a local database;
+   - a failing git command.
+3. **Build directories git does not ignore:** a worktree directory is eligible only when it is untracked, git-ignored, idle, closed, and free of nested repositories, mount points, and `.env*` files.
+4. **Docker and Podman data:** containers, volumes, images, and build cache are left alone. Docker limits its own build cache.
+
+### Also good to know
+- **Logs** are trimmed in place, so `launchd` keeps writing to them. Only `macos-agent-server-*.log` is trimmed unless you set `trim_all_user_logs`.
+- **Low-disk alerts (`ntfy_url`)** send the hostname and the 8 largest `~/` directory names and sizes to that URL. Use a private, authenticated topic.
 
 ---
 
-## <a id="reaper"></a>9. `reaper` (Opt-in) — Idle AI CLIs & Optional GUI Cleanup
+## <a id="reaper"></a>8. `reaper` (Opt-in) — Idle AI CLIs & Optional GUI Cleanup
 
 **Opt-in module (user, requires `gui/<uid>` session). Always run `./macos-agent-server preview` before enabling.**
 
-- **Own UID only:** queries `ps -U <uid>`, catches vanished PIDs cleanly, never sends `SIGHUP` to parent shells, and never kills generic unknown processes (such as `tmux` servers).
+- **Own processes only:** reads `ps -U <uid>`, never signals parent shells or `tmux`, and re-checks the process identity right before stopping it.
 - **Major CLIs supported:** `claude`, `codex`, `gemini`, `opencode`, `aider`, `cursor-agent`, `copilot` (+ `reaper.extra_agents`).
-- **Most recent activity wins:** computes `max(native_session_log_mtime, tty_activity_mtime, last_cpu_progress_time)`. An old session log never overrides a live terminal or growing CPU usage. Agents with any active non-shell child process or protected ancestor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, `T3 Code` / `t3 serve`) are skipped.
+- **Most recent activity wins:** takes the latest of session log, TTY, CPU, and tool activity. A running tool protects its session, and the idle clock restarts when the tool ends. A local MCP server started with the session protects it only while it uses CPU. Sessions under a supervisor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, T3 Code) are skipped.
+- **Unknown means keep:** when `ps` or `lsof` fails, nothing is stopped.
 - **Privacy-safe logs:** logs only PID, agent name, and idle hours (never full command lines).
 - **GUI cleanup is opt-in (empty lists by default):** `ephemeral_gui_apps` and `window_close_apps` default to `[]`. When explicitly configured, GUI cleanup runs only if:
   1. `IOHIDSystem HIDIdleTime >= gui_idle_hours` (fail-safe on `ioreg` error),
@@ -156,18 +145,19 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 
 ---
 
-## <a id="pf"></a>10. `pf` (Opt-in) — LAN Admin Port Blocking via Apple PF Anchor
+## <a id="pf"></a>9. `pf` (Opt-in) — LAN Admin Port Blocking via Apple PF Anchor
 
 **Opt-in module (sudo).** Blocks inbound TCP `22` and `5900` on configured LAN interfaces while leaving Tailscale (`utun*`) and loopback untouched.
 
 - Loads into Apple's `com.apple/250.<prefix>` anchor without editing `/etc/pf.conf` (survives macOS updates).
 - Validates syntax via `pfctl -nf` before loading.
 - Refuses to activate if Tailscale is inactive **and** `pf.rescue_lan_ip` is empty.
-- Supports `--pf-rollback-seconds 60` to auto-flush the anchor if a new connection fails to verify.
+- Refuses to run from a LAN session that the rules would cut. Connect through Tailscale or from `pf.rescue_lan_ip`.
+- Asks you to confirm within 60 seconds (`--pf-rollback-seconds`). Otherwise a detached root process puts the previous state back, even if your terminal is gone.
 
 ---
 
-## <a id="ssh"></a>11. `ssh` (Opt-in) — Key-Only SSH Hardening Drop-In
+## <a id="ssh"></a>10. `ssh` (Opt-in) — Key-Only SSH Hardening Drop-In
 
 **Opt-in module (sudo).** Installs `/etc/ssh/sshd_config.d/050-<prefix>.conf`:
 - Uses prefix `050-` so it sorts **before** Apple's `100-macos.conf` (OpenSSH uses first-match-wins).
@@ -178,15 +168,15 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 
 ---
 
-## <a id="tmux"></a>12. `tmux` (Opt-in) — LaunchAgent-Managed Persistent `tmux` Server
+## <a id="tmux"></a>11. `tmux` (Opt-in) — LaunchAgent-Managed Persistent `tmux` Server
 
 **Opt-in module (no sudo, requires `tmux` installed).** Installs `~/Library/LaunchAgents/<prefix>.tmux.plist`:
 - **Why:** when an AI coding session or supervisor (T3 Code, Conductor, SSH wrapper) forks the first `tmux` server, that server inherits the session's tracking environment/process tree and gets killed when the session exits — taking down every other agent's panes with it.
-- **How:** launches `tmux -D` directly under `launchd` (`ProcessType: Interactive`, `KeepAlive: true`, `SoftResourceLimits.NumberOfFiles: 1048576` so builds inside panes never hit launchd's 256-FD default). If a `tmux` server is already running, the wrapper waits cleanly instead of clobbering it.
+- **How:** launches `tmux -D` directly under `launchd` (`ProcessType: Interactive`, `KeepAlive: true`, `SoftResourceLimits.NumberOfFiles: 1048576` so builds inside panes never hit launchd's 256-FD default). If a `tmux` server is already running, the wrapper waits for it to exit (checked every 30 s).
 
 ---
 
-## <a id="mdm"></a>13. `mdm` — Role-Scoped PPPC, Managed Login Items & Quiet Notifications
+## <a id="mdm"></a>12. `mdm` — Role-Scoped PPPC, Managed Login Items & Quiet Notifications
 
 - **Role-scoped PPPC (`mdm-profiles`):**
   - Terminals (`Terminal`, `iTerm`, `Ghostty`, `WezTerm`, `Warp`, `Alacritty`) & `/usr/libexec/sshd-keygen-wrapper`: Accessibility, Full Disk Access, PostEvent, AppleEvents, and `AllowStandardUserToSetSystemService` for ScreenCapture/ListenEvent (pass `--no-builtins` if you do not want default `sshd-keygen-wrapper`/`osascript`/`python3` entries).
@@ -198,7 +188,7 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 
 ---
 
-## <a id="inspect"></a>14. Host Readiness Diagnostics (`inspect`)
+## <a id="inspect"></a>13. Host Readiness Diagnostics (`inspect`)
 
 `./macos-agent-server inspect [--readiness] [--json] [--redact]` checks read-only items that commonly break unattended Mac servers and outputs a structured `readiness` checklist with security trade-offs and exact remediation steps (see [`docs/SETUP-GUIDE.md`](SETUP-GUIDE.md) for the complete A-to-Z walkthrough):
 - **FileVault, `autoLoginUser` & Screen Lock:** flags whether power-loss reboots will pause at pre-boot unlock, whether user LaunchAgents won't start until login, or whether `sysadminctl -screenLock status` is still active.
@@ -209,4 +199,16 @@ Disables 24 Apple consumer, Photos, Siri, Screen Time, Spotlight-knowledge, and 
 - **OrbStack (when installed):** reads `orbctl config get memory_mib`/`cpu` and checks `/Applications/OrbStack.app` for an unapproved `com.apple.quarantine` flag (which can block unattended login-item startup after reboot; fix with a clean `ditto` copy + `xattr -dr com.apple.quarantine` swap).
 - **APFS local snapshots:** counts `tmutil listlocalsnapshots /` (read-only; never auto-deleted).
 - **Headless display:** checks `system_profiler SPDisplaysDataType` and warns only if no display is active (modern Apple Silicon Macs often provide a native 1080p virtual display without any HDMI dongle; older macOS/Intel hosts or cold boots may still need a virtual display or dummy plug for GUI automation).
-- **SSH keys, Homebrew in `~/.zshenv`, `gui/<uid>` session, `launchctl limit maxfiles`, `tmux`, MDM status, and Docker context.**
+- **SSH keys, Homebrew in `~/.zshenv`, `gui/<uid>` session, `launchctl limit maxfiles`, `tmux`, and MDM status.**
+
+---
+
+## <a id="not-included"></a>14. Tested and Left Out
+
+We measure before adding a tweak. These were tested on macOS 27.3 with SIP on, or measured on a live Mac mini over 3.8 days, and are left out on purpose.
+
+| Popular tweak | What happens |
+| --- | --- |
+| `launchctl disable` + kill for Photos analysis, Siri, Apple Intelligence, Tips, widgets | No lasting effect. With 29 agents disabled and killed, 19 of the 30 we track were running 46 seconds later, against 14 before. Every override is gone after a reboot, and `launchctl bootout` is refused by SIP. |
+| Removing widgets and animated wallpaper to save CPU | Real but tiny: about 18 CPU seconds each over 3.8 days, and 40 MB of RAM for the Weather widget. Remove them by hand in System Settings if you like. |
+| Purging unified logs or Time Machine snapshots | macOS already limits both. Erasing them destroys diagnostic history or recovery points. |

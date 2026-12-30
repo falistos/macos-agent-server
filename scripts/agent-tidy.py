@@ -2,28 +2,18 @@
 """Disk-pressure and workspace maintenance for a headless macOS AI agent server.
 
 Safety invariants:
-  - Never deletes Docker containers, volumes, or images (and never invokes podman prune).
-    Opt-in local-context Docker build-cache prune (`AGENT_TIDY_DOCKER_BUILDER_PRUNE=1`)
-    runs ONLY under disk pressure (`< LOW_GB`).
-  - Never removes files or directories when `lsof` fails or times out, and resolves
-    both symlinks and UTF-8 / `\\xNN` lsof escapes before matching open paths.
+  - Never touches Docker or Podman containers, volumes, images, or build cache.
+  - Removes nothing that depends on open files when `lsof` fails or times out.
   - Never removes or traverses mounted filesystems (DMG, SMB, SSHFS) under `/tmp`.
-  - Never removes any directory containing a local/bare/raw-`.git`/unpushed/dirty/stashed/nested
-    git repo, or a git repo containing sensitive `.env`/`.envrc` files, regardless of age.
-  - Never removes a `build/`/`dist/` directory unless it is untracked, explicitly gitignored,
-    free of open files, free of mount points, and free of nested git repositories.
-  - Never prunes active cache directories (`_npx`, `.gradle/caches`, `.cargo/registry/cache`,
-    `DerivedData`) while open files exist inside them or when `lsof` failed.
-  - Homebrew CLI cask unquarantine is opt-in (`AGENT_TIDY_UNQUARANTINE_CASKS=off` by default).
-  - Log trimming defaults to `macos-agent-server-*.log` only and uses bounded EOF reads.
-
-Options:
-  -n          Dry-run (print actions without modifying files).
-  --pressure  Force pressure tier.
-  --critical  Force critical tier.
+  - Keeps any temp directory that holds an `.env*` file, or a git repo with unpushed, stashed,
+    dirty, hidden, nested, or git-ignored local data, regardless of age.
+  - Removes a build directory only when it is untracked, git-ignored, idle, closed, and free of
+    mount points, `.env*` files, and nested git repositories.
+  - Removes a cache directory only while no process holds a file open in it.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -32,9 +22,9 @@ import shutil
 import socket
 import stat
 import subprocess
-import sys
 import time
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -42,10 +32,7 @@ from pathlib import Path
 
 HOME = Path.home()
 STATE = HOME / ".local/state/macos-agent-server-tidy.json"
-DRY = "-n" in sys.argv[1:]
-FORCE_LEVEL = os.environ.get("AGENT_TIDY_FORCE_LEVEL", "").strip().lower()
-FORCE_CRITICAL = "--critical" in sys.argv[1:] or FORCE_LEVEL == "critical"
-FORCE_PRESSURE = FORCE_CRITICAL or "--pressure" in sys.argv[1:] or FORCE_LEVEL == "pressure"
+DRY = False  # Set by main() from --dry-run.
 
 
 def _finite_float_env(name: str, default: float) -> float:
@@ -76,12 +63,12 @@ ARTIFACT_DIRS = {
     ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache",
     ".tox", ".nox", ".zig-cache", "zig-out",
 }
+REGENERABLE_DIRS = ARTIFACT_DIRS | {"__pycache__"}
 CHECKOUT_KEEP = {".venv", "venv", "node_modules"}
 TMP_KEEP_PREFIX = (
     "com.apple.", "tmux-", "claude-", "codex-", "gemini-", "ssh-", "TemporaryItems", ".AddressBook",
 )
 TMP_KEEP_SUFFIX = ("Service", "Registrar", "-shm", "-wal")
-SENSITIVE_IGNORED_FILES = (".env",)
 DEFAULT_CHECKOUT_NAMES = ("workspace", "Developer", "Projects", "src")
 DEFAULT_WORKTREE_RELPATHS = (".claude/worktrees", ".codex/worktrees", ".t3/worktrees", "conductor/workspaces")
 LSOF_HEX_RE = re.compile(rb"\\x([0-9a-fA-F]{2})")
@@ -93,7 +80,6 @@ def parse_csv_env(name: str) -> set[str]:
 
 
 SKIP_CLEANERS = parse_csv_env("AGENT_TIDY_SKIP_CLEANERS")
-ALLOW_DOCKER_BUILDER_PRUNE = os.environ.get("AGENT_TIDY_DOCKER_BUILDER_PRUNE", "0") == "1"
 TRIM_ALL_USER_LOGS = os.environ.get("AGENT_TIDY_TRIM_ALL_LOGS", "0") == "1"
 
 
@@ -101,13 +87,11 @@ TRIM_ALL_USER_LOGS = os.environ.get("AGENT_TIDY_TRIM_ALL_LOGS", "0") == "1"
 class Ages:
     worktree: int
     build: int
-    builder: int
     tmp: int
 
 
-ROUTINE = Ages(worktree=48 * HOUR, build=6 * HOUR, builder=72 * HOUR, tmp=24 * HOUR)
+ROUTINE = Ages(worktree=48 * HOUR, build=6 * HOUR, tmp=24 * HOUR)
 PRESSURE = replace(ROUTINE, worktree=24 * HOUR, build=1 * HOUR, tmp=3 * HOUR)
-CRITICAL = replace(PRESSURE, builder=0)
 counts: dict[str, int] = {}
 
 
@@ -230,9 +214,6 @@ def is_git_dir_structure(path: Path | str) -> bool:
     return (p / "HEAD").is_file() and (p / "objects").is_dir() and (p / "refs").is_dir()
 
 
-is_bare_git_repo = is_git_dir_structure
-
-
 def _is_network_remote(url: str) -> bool:
     """Return True only when a git remote URL looks like an external/network remote, not a local path."""
     u = url.strip()
@@ -254,10 +235,6 @@ def _network_remote_names(repo_root: Path | str) -> list[str]:
         if len(parts) >= 3 and parts[2] == "(push)" and _is_network_remote(parts[1]) and parts[0] not in names:
             names.append(parts[0])
     return names
-
-
-def _has_network_remote(repo_root: Path | str) -> bool:
-    return bool(_network_remote_names(repo_root))
 
 
 def contains_git_repo(path: Path | str) -> bool:
@@ -285,15 +262,10 @@ def _contains_sensitive_env(repo_root: Path | str) -> bool:
     return False
 
 
-def newest_mtime(root_path: Path | str, depth_max: int | None = None) -> float:
+def newest_mtime(root_path: Path | str) -> float:
     newest = 0.0
-    root_p = Path(root_path)
-    for root, dirs, files in os.walk(root_p, followlinks=False):
-        depth = len(Path(root).relative_to(root_p).parts)
-        if depth_max is not None and depth >= depth_max:
-            dirs[:] = []
-        else:
-            dirs[:] = [d for d in dirs if d not in ARTIFACT_DIRS and d not in (".git", "run")]
+    for root, dirs, files in os.walk(root_path, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in ARTIFACT_DIRS and d not in (".git", "run")]
         for f in files:
             try:
                 newest = max(newest, os.lstat(os.path.join(root, f)).st_mtime)
@@ -330,6 +302,27 @@ def idle(wt: Path, seconds: int) -> bool:
     return newest_mtime(wt) < cutoff
 
 
+def _has_ignored_data(repo_root: Path | str) -> bool:
+    """Return True if git-ignored files exist outside known build/cache directories (local DBs, exports, notes)."""
+    rc, out = git(
+        repo_root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"
+    )
+    if rc != 0:
+        return True
+    for entry in filter(None, out.split("\0")):
+        if not REGENERABLE_DIRS.isdisjoint(entry.split("/")):
+            continue
+        if not entry.endswith("/"):
+            if os.path.basename(entry) != ".DS_Store":
+                return True
+            continue
+        for _, dirs, files in os.walk(os.path.join(repo_root, entry)):
+            dirs[:] = [d for d in dirs if d not in REGENERABLE_DIRS]
+            if any(f != ".DS_Store" for f in files):
+                return True
+    return False
+
+
 def holds_work(entry: Path | str) -> bool:
     """Return True if `entry` contains ANY git work that is not safely pushed to a network remote:
     - Bare git repositories or raw `.git` directory copies
@@ -338,7 +331,8 @@ def holds_work(entry: Path | str) -> bool:
     - Stashed changes (`git stash list`)
     - Uncommitted, untracked, or skip-worktree files (ignoring user's `status.showUntrackedFiles=no`)
     - Nested git repositories inside ignored or build folders
-    - Sensitive untracked/ignored `.env*` files (including inside `target/` or `build/`)
+    - Sensitive `.env*` files (including inside `target/` or `build/`)
+    - Any other git-ignored file outside known build/cache directories
     """
     entry_p = Path(entry)
     for cur, dirs, files in os.walk(entry_p, followlinks=False):
@@ -369,7 +363,7 @@ def holds_work(entry: Path | str) -> bool:
                 or has_hidden_flags
             ):
                 return True
-            if _contains_sensitive_env(cur):
+            if _contains_sensitive_env(cur) or _has_ignored_data(cur):
                 return True
             # Never descend into `.git` itself, but DO keep descending into subdirectories
             # so nested git repos inside ignored folders are still detected.
@@ -415,43 +409,6 @@ def worktree_roots(home: Path = HOME) -> list[Path]:
     return seen
 
 
-def discover_homebrew_cli_casks(
-    bin_dir: Path = Path("/opt/homebrew/bin"),
-    caskroom: Path = Path("/opt/homebrew/Caskroom"),
-) -> list[Path]:
-    if not bin_dir.is_dir() or not caskroom.is_dir():
-        return []
-    caskroom_real = os.path.realpath(caskroom)
-    found: dict[str, Path] = {}
-    try:
-        entries = list(bin_dir.iterdir())
-    except OSError:
-        return []
-    for entry in entries:
-        if not entry.is_symlink():
-            continue
-        target = os.path.realpath(entry)
-        if target.startswith(caskroom_real + "/"):
-            cask_name = target[len(caskroom_real) + 1 :].split("/", 1)[0]
-            cdir = caskroom / cask_name
-            if cdir.is_dir():
-                found[cask_name] = cdir
-    return [found[k] for k in sorted(found)]
-
-
-def target_cask_dirs(
-    setting: str | None = None,
-    bin_dir: Path = Path("/opt/homebrew/bin"),
-    caskroom: Path = Path("/opt/homebrew/Caskroom"),
-) -> list[Path]:
-    mode = (setting if setting is not None else os.environ.get("AGENT_TIDY_UNQUARANTINE_CASKS", "off")).strip()
-    if not mode or mode.lower() == "off":
-        return []
-    if mode.lower() == "auto":
-        return discover_homebrew_cli_casks(bin_dir=bin_dir, caskroom=caskroom)
-    return [caskroom / c.strip() for c in mode.split(",") if c.strip() and (caskroom / c.strip()).is_dir()]
-
-
 def read_tail_lines(path: Path, keep_lines: int = USER_LOG_KEEP_LINES, max_bytes: int = LOG_READ_MAX_BYTES) -> list[bytes]:
     """Read at most `keep_lines` from EOF in bounded 64 KiB chunks without loading huge logs into RAM."""
     chunk_size = 65536
@@ -470,14 +427,14 @@ def read_tail_lines(path: Path, keep_lines: int = USER_LOG_KEEP_LINES, max_bytes
     return bytes(data).splitlines(keepends=True)[-keep_lines:]
 
 
-def trim_log_file(path: Path, max_mb: int = USER_LOG_MAX_MB, keep_lines: int = USER_LOG_KEEP_LINES, dry: bool = DRY) -> bool:
+def trim_log_file(path: Path, max_mb: int = USER_LOG_MAX_MB, keep_lines: int = USER_LOG_KEEP_LINES) -> bool:
     """Trim an oversized log file in-place using bounded EOF reads so launchd FDs remain valid."""
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size <= max_mb * 1024 * 1024:
             return False
     except OSError:
         return False
-    if dry:
+    if DRY:
         log(f"would trim log {path} (> {max_mb} MB)")
         return True
     tail = read_tail_lines(path, keep_lines=keep_lines)
@@ -545,8 +502,8 @@ def tidy_tmp(busy: list[str], ages: Ages) -> None:
                 continue
             if newest > now - ages.tmp:
                 continue
-            if e.is_dir(follow_symlinks=False) and holds_work(e.path):
-                log(f"kept tmp {e.path}: contains local, stashed, nested, or unpushed git work")
+            if e.is_dir(follow_symlinks=False) and (_contains_sensitive_env(e.path) or holds_work(e.path)):
+                log(f"kept tmp {e.path}: contains .env files or local git work")
                 continue
             remove(e.path, "tmp")
 
@@ -558,22 +515,25 @@ def tidy_artifacts(busy: list[str], ages: Ages) -> None:
     for wt_root in worktree_roots():
         candidates = list(wt_root.glob("*")) + list(wt_root.glob("*/*"))
         for wt in sorted(set(candidates)):
-            if not wt.is_dir() or not (wt / ".git").exists():
+            if not wt.is_dir() or not (wt / ".git").exists() or not idle(wt, ages.build):
                 continue
             for d in build_dirs(wt, ARTIFACT_DIRS):
                 if inside(busy, d) or max(d.lstat().st_mtime, newest_mtime(d)) > cutoff:
                     continue
-                if not idle(wt, ages.build):
-                    continue
                 if not is_safely_deletable_build_dir(wt, d):
                     continue
                 remove(d, "build-dir")
+    idle_repos: dict[str, bool] = {}
     for root in checkout_roots():
         for d in build_dirs(root, set(), skip=CHECKOUT_KEEP):
             if inside(busy, d) or max(d.lstat().st_mtime, newest_mtime(d)) > cutoff:
                 continue
             rc, top = git(d.parent, "rev-parse", "--show-toplevel")
-            if rc != 0 or not top or not idle(Path(top), ages.build):
+            if rc != 0 or not top:
+                continue
+            if top not in idle_repos:
+                idle_repos[top] = idle(Path(top), ages.build)
+            if not idle_repos[top]:
                 continue
             if not is_safely_deletable_build_dir(Path(top), d):
                 continue
@@ -595,160 +555,99 @@ def stop_idle_fsmonitors(pairs: list[tuple[str, str]], ages: Ages) -> None:
         log(f"stopped fsmonitor {wt}" if rc == 0 else f"fsmonitor stop FAILED {wt}: {out[-200:]}")
 
 
-def tidy_macos_hygiene(busy: list[str] | None, ages: Ages) -> None:
-    now = time.time()
-    if "quarantine" not in SKIP_CLEANERS:
-        for cdir in target_cask_dirs():
-            rc_x, out = run(["xattr", "-r", str(cdir)], timeout=60)
-            if rc_x != 0 or "com.apple.quarantine" not in out:
+def tidy_chrome_clones(busy: list[str], ages: Ages) -> None:
+    if "chrome" in SKIP_CLEANERS:
+        return
+    rc, user_tmp = run(["getconf", "DARWIN_USER_TEMP_DIR"])
+    if rc != 0 or not user_tmp:
+        return
+    clones = Path(os.path.realpath(user_tmp)).parent / "X/com.google.Chrome.code_sign_clone"
+    if not clones.is_dir():
+        return
+    cutoff = time.time() - ages.tmp
+    for entry in sorted(clones.iterdir()):
+        if entry.is_symlink() or inside(busy, entry):
+            continue
+        try:
+            if newest_ctime(entry) > cutoff:
                 continue
-            counts["cask-unquarantine"] = counts.get("cask-unquarantine", 0) + 1
-            if DRY:
-                log(f"would strip com.apple.quarantine from {cdir}")
-            else:
-                run(["xattr", "-dr", "com.apple.quarantine", str(cdir)], timeout=60)
-                log(f"stripped com.apple.quarantine from {cdir}")
-
-    if "chrome" not in SKIP_CLEANERS and busy is not None:
-        rc_tmp, user_tmp = run(["getconf", "DARWIN_USER_TEMP_DIR"])
-        if rc_tmp == 0 and user_tmp:
-            clones = Path(os.path.realpath(user_tmp)).parent / "X/com.google.Chrome.code_sign_clone"
-            if clones.is_dir():
-                for entry in sorted(clones.iterdir()):
-                    if entry.is_symlink() or inside(busy, entry):
-                        continue
-                    try:
-                        if newest_ctime(entry) > now - ages.tmp:
-                            continue
-                    except OSError:
-                        continue
-                    remove(entry, "chrome-clone")
-
-    if "logs" not in SKIP_CLEANERS:
-        logs_dir = HOME / "Library/Logs"
-        if logs_dir.is_dir():
-            pattern = "*.log" if TRIM_ALL_USER_LOGS else "macos-agent-server-*.log"
-            for lf in logs_dir.glob(pattern):
-                try:
-                    if trim_log_file(lf):
-                        counts["log-trim"] = counts.get("log-trim", 0) + 1
-                except OSError as e:
-                    log(f"log trim FAILED {lf}: {e}")
+        except OSError:
+            continue
+        remove(entry, "chrome-clone")
 
 
-def _remove_cache_dir_if_idle(path: Path, busy: list[str] | None, kind: str) -> None:
-    """Remove a cache directory only if it exists, `lsof` succeeded, and no process holds files open in it."""
+def tidy_logs() -> None:
+    if "logs" in SKIP_CLEANERS:
+        return
+    pattern = "*.log" if TRIM_ALL_USER_LOGS else "macos-agent-server-*.log"
+    for lf in (HOME / "Library/Logs").glob(pattern):
+        try:
+            if trim_log_file(lf):
+                counts["log-trim"] = counts.get("log-trim", 0) + 1
+        except OSError as e:
+            log(f"log trim FAILED {lf}: {e}")
+
+
+def _remove_cache_dir_if_idle(path: Path, kind: str) -> None:
+    """Remove a cache directory only if a fresh `lsof` succeeds and shows no open file in it."""
     if not path.is_dir() or path.is_symlink():
         return
-    if busy is None:
+    pairs = open_paths()
+    if pairs is None:
         log(f"skipped {kind} {path}: lsof unavailable")
-        return
-    if inside(busy, path):
+    elif inside([p for _, p in pairs], path):
         log(f"kept {kind} {path}: open files detected")
+    else:
+        remove(path, kind)
+
+
+def _prune_with(tool: str, *args: str) -> None:
+    """Run a package manager's own prune command when the tool is installed."""
+    cleaner = "pip" if tool == "pip3" else tool
+    if cleaner in SKIP_CLEANERS or not shutil.which(tool):
         return
-    remove(path, kind)
+    cmd = " ".join((tool, *args))
+    if DRY:
+        log(f"would run: {cmd}")
+        return
+    rc, out = run([tool, *args], timeout=600, env={**os.environ, "UV_LOCK_TIMEOUT": "60"})
+    if rc != 0:
+        log(f"{cmd} FAILED (rc={rc}): {out[-200:]}")
 
 
-def tidy_caches(busy: list[str] | None, pressure: bool, critical: bool) -> None:
+def _go_cache_oversized() -> bool:
+    if "go" in SKIP_CLEANERS or not shutil.which("go"):
+        return False
+    rc_go, gocache = run(["go", "env", "GOCACHE"])
+    if rc_go != 0 or not gocache:
+        return False
+    rc_du, du = run(["du", "-sk", gocache])
+    return rc_du == 0 and du[:1].isdigit() and int(du.split()[0]) > GO_CACHE_MAX_GB * 2**20
+
+
+def tidy_caches(pressure: bool, critical: bool) -> None:
     if "caches" in SKIP_CLEANERS:
         return
-
-    # Routine tier (conservative, CLI-native safe prune)
-    if "uv" not in SKIP_CLEANERS and shutil.which("uv"):
-        if DRY:
-            log("would run: uv cache prune")
-        else:
-            env = dict(os.environ, UV_LOCK_TIMEOUT="60")
-            subprocess.run(["uv", "cache", "prune"], capture_output=True, text=True, env=env)
-    if "brew" not in SKIP_CLEANERS and shutil.which("brew"):
-        if DRY:
-            log("would run: brew cleanup --prune=7 -s")
-        else:
-            run(["brew", "cleanup", "--prune=7", "-s"], timeout=600)
-
-    # Pressure tier (< LOW_GB)
+    _prune_with("uv", "cache", "prune")
+    _prune_with("brew", "cleanup", "--prune=7", "-s")
+    if critical or _go_cache_oversized():
+        _prune_with("go", "clean", "-cache")
     if pressure:
         if "npx" not in SKIP_CLEANERS:
-            _remove_cache_dir_if_idle(HOME / ".npm/_npx", busy, "cache-npx")
-        if "pnpm" not in SKIP_CLEANERS and shutil.which("pnpm"):
-            if DRY:
-                log("would run: pnpm store prune")
-            else:
-                run(["pnpm", "store", "prune"], timeout=600)
-        if "yarn" not in SKIP_CLEANERS and shutil.which("yarn"):
-            if DRY:
-                log("would run: yarn cache clean")
-            else:
-                run(["yarn", "cache", "clean"], timeout=600)
-        if "bun" not in SKIP_CLEANERS and shutil.which("bun"):
-            if DRY:
-                log("would run: bun pm cache rm")
-            else:
-                run(["bun", "pm", "cache", "rm"], timeout=300)
-        if "pip" not in SKIP_CLEANERS and shutil.which("pip3"):
-            if DRY:
-                log("would run: pip3 cache purge")
-            else:
-                run(["pip3", "cache", "purge"], timeout=300)
-
-    if "go" not in SKIP_CLEANERS and shutil.which("go"):
-        rc_go, gocache = run(["go", "env", "GOCACHE"])
-        rc_du, du = run(["du", "-sk", gocache]) if (rc_go == 0 and gocache) else (1, "")
-        if critical or (rc_du == 0 and du[:1].isdigit() and int(du.split()[0]) > GO_CACHE_MAX_GB * 2**20):
-            if DRY:
-                log(f"would run: go clean -cache ({gocache})")
-            else:
-                run(["go", "clean", "-cache"], timeout=600)
-
-    # Critical tier (< ALERT_GB) — directory removals ALWAYS check lsof first
+            _remove_cache_dir_if_idle(HOME / ".npm/_npx", "cache-npx")
+        _prune_with("pnpm", "store", "prune")
+        _prune_with("yarn", "cache", "clean")
+        _prune_with("bun", "pm", "cache", "rm")
+        _prune_with("pip3", "cache", "purge")
     if critical:
-        if "npm" not in SKIP_CLEANERS and shutil.which("npm"):
-            if DRY:
-                log("would run: npm cache clean --force")
-            else:
-                run(["npm", "cache", "clean", "--force"], timeout=600)
-        if "cargo" not in SKIP_CLEANERS:
-            _remove_cache_dir_if_idle(HOME / ".cargo/registry/cache", busy, "cache-cargo")
-        if "gradle" not in SKIP_CLEANERS:
-            _remove_cache_dir_if_idle(HOME / ".gradle/caches", busy, "cache-gradle")
-        if "xcode" not in SKIP_CLEANERS:
-            _remove_cache_dir_if_idle(HOME / "Library/Developer/Xcode/DerivedData", busy, "cache-xcode")
-
-
-def is_local_docker_context() -> bool:
-    """Ensure we never send prune commands to a remote DOCKER_HOST or remote context endpoint."""
-    host = os.environ.get("DOCKER_HOST", "").strip()
-    if host:
-        return host.startswith("unix://")
-    rc, endpoint = run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], timeout=15)
-    if rc != 0:
-        return False
-    ep = endpoint.strip()
-    return ep == "" or ep.startswith("unix://")
-
-
-def tidy_container_builder_cache(ages: Ages, pressure: bool) -> None:
-    """Opt-in ONLY, pressure-tier ONLY, local-context Docker build cache ONLY.
-
-    Podman is intentionally excluded because `podman builder prune -af` aliases
-    `podman image prune -af` and deletes unused container images.
-    """
-    if not ALLOW_DOCKER_BUILDER_PRUNE or not pressure:
-        return
-    if "docker" not in SKIP_CLEANERS and shutil.which("docker") and is_local_docker_context():
-        rc, _ = run(["docker", "info", "--format", "{{.ID}}"], timeout=15)
-        if rc == 0:
-            if DRY:
-                cmd = (
-                    f"docker builder prune -f --filter until={ages.builder // HOUR}h"
-                    if ages.builder
-                    else "docker builder prune -af"
-                )
-                log(f"would run (opt-in, pressure tier): {cmd}")
-            elif ages.builder:
-                run(["docker", "builder", "prune", "-f", "--filter", f"until={ages.builder // HOUR}h"], timeout=600)
-            else:
-                run(["docker", "builder", "prune", "-af"], timeout=600)
+        _prune_with("npm", "cache", "clean", "--force")
+        for cleaner, rel in (
+            ("cargo", ".cargo/registry/cache"),
+            ("gradle", ".gradle/caches"),
+            ("xcode", "Library/Developer/Xcode/DerivedData"),
+        ):
+            if cleaner not in SKIP_CLEANERS:
+                _remove_cache_dir_if_idle(HOME / rel, f"cache-{cleaner}")
 
 
 def largest(top: int = 8) -> str:
@@ -808,21 +707,25 @@ def save_state(state: dict) -> None:
 
 def tidy(ages: Ages, pressure: bool, critical: bool, full: bool) -> None:
     before = free_gb()
-    pairs = open_paths()
-    busy = [p for _, p in pairs] if pairs is not None else None
-    steps = []
-    if busy is not None:
-        steps.append(lambda: tidy_tmp(busy, ages))
+
+    def with_open_paths(step: Callable[[list[tuple[str, str]]], None]) -> Callable[[], None]:
+        """Take a fresh `lsof` snapshot right before each step, since earlier steps can run for minutes."""
+
+        def runner() -> None:
+            pairs = open_paths()
+            if pairs is not None:
+                step(pairs)
+
+        return runner
+
+    steps = [with_open_paths(lambda pairs: tidy_tmp([p for _, p in pairs], ages))]
     if full:
-        if busy is not None and pairs is not None:
-            steps += [
-                lambda: tidy_artifacts(busy, ages),
-                lambda: stop_idle_fsmonitors(pairs, ages),
-            ]
         steps += [
-            lambda: tidy_macos_hygiene(busy, ages),
-            lambda: tidy_caches(busy, pressure, critical),
-            lambda: tidy_container_builder_cache(ages, pressure),
+            with_open_paths(lambda pairs: tidy_artifacts([p for _, p in pairs], ages)),
+            with_open_paths(lambda pairs: stop_idle_fsmonitors(pairs, ages)),
+            with_open_paths(lambda pairs: tidy_chrome_clones([p for _, p in pairs], ages)),
+            tidy_logs,
+            lambda: tidy_caches(pressure, critical),
         ]
     for step in steps:
         try:
@@ -834,18 +737,26 @@ def tidy(ages: Ages, pressure: bool, critical: bool, full: bool) -> None:
     log(f"{'dry run' if DRY else 'done'} ({kind}): {done}; free {before:.1f} GB -> {free_gb():.1f} GB")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    global DRY
+    parser = argparse.ArgumentParser(description="Disk janitor for a headless Mac running AI agents.")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Print actions without changing anything")
+    parser.add_argument("--level", choices=("auto", "pressure", "critical"), default="auto", help="Force a disk-pressure tier")
+    args = parser.parse_args(argv)
+    DRY = args.dry_run
+    force_critical = args.level == "critical"
+    force_pressure = args.level != "auto"
     state = load_state()
     now, free = time.time(), free_gb()
-    pressure = FORCE_PRESSURE or (free < LOW_GB and (
+    pressure = force_pressure or (free < LOW_GB and (
         now - state.get("pressure", 0) >= PRESSURE_RETRY
         or free < state.get("pressure_free", 0) - PRESSURE_RETRY_DROP_GB
         or free < ALERT_GB <= state.get("pressure_free", 0)
     ))
-    critical = pressure and (FORCE_CRITICAL or free < ALERT_GB)
+    critical = pressure and (force_critical or free < ALERT_GB)
     full = pressure or DRY or now - state.get("routine", 0) >= ROUTINE_EVERY
     if full or now - state.get("tmp", 0) >= TMP_EVERY:
-        ages = CRITICAL if critical else PRESSURE if pressure else ROUTINE
+        ages = PRESSURE if pressure else ROUTINE
         tidy(ages, pressure, critical, full)
         if not DRY:
             state["tmp"] = now

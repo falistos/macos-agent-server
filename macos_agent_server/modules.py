@@ -2,22 +2,23 @@
 from __future__ import annotations
 
 import getpass
+import ipaddress
 import os
 import plistlib
 import select
+import shlex
 import shutil
-import signal
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .backup import backup_path, restore_baseline_backup, save_baseline_backup
+from .backup import restore_backup
 from .bootstrap import remove_zshenv_homebrew_block
-from .checks import CHECK_HANDLERS, check_tmux
 from .config import validate_label_prefix
 from .plists import (
-    build_bloat_plist,
     build_fseventsd_plist,
     build_headless_boot_plist,
     build_pf_plist,
@@ -31,21 +32,24 @@ from .plists import (
     root_support_dir,
 )
 from .system import (
-    BLOAT_AGENTS,
     GIT_SETTINGS,
     PMSET_CORE_KEYS,
     PMSET_SETTINGS,
     SCRIPTS_DIR,
+    SOFTWARE_UPDATE_KEYS,
+    SOFTWARE_UPDATE_PLIST,
     UI_DEFAULTS,
     bootstrap_agent,
     bootstrap_daemon,
     cmd_out as _out,
-    cmd_out_with_env as _out_with_env,
+    has_battery,
     install_file,
     run_cmd,
-    safe_print as _safe_print,
-    tmux_has_active_sessions,
+    tmux_sessions_active,
 )
+
+
+PF_ROLLBACK_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -82,9 +86,9 @@ MODULES: tuple[ModuleMeta, ...] = (
         True,
         False,
         False,
-        "Disable Spotlight indexing and re-enforce on every boot",
-        "Stops mds_stores from burning CPU/I/O indexing millions of ephemeral worktree files. Re-enforced "
-        "at boot because recent macOS releases silently re-enable indexing on /System/Volumes/Data after reboot.",
+        "Disable Spotlight indexing on every volume, now and at boot",
+        "Stops mds_stores from burning CPU/I/O indexing millions of ephemeral worktree files. Repeated at boot "
+        "to cover new volumes and macOS updates that turn indexing back on.",
     ),
     ModuleMeta(
         "ui",
@@ -105,15 +109,6 @@ MODULES: tuple[ModuleMeta, ...] = (
         "while enabling untrackedcache and commitgraph to keep git status/log fast.",
     ),
     ModuleMeta(
-        "bloat",
-        False,
-        True,
-        True,
-        "Opt-in: disable 24 Apple consumer/Photos/Siri/AI agents at every login",
-        "Re-disables Photos, iCloud Photos, Siri, Screen Time, and Apple Intelligence background agents at login. "
-        "Opt-in because it affects consumer Apple apps (Photos/Siri/Screen Time) if you use them on this Mac.",
-    ),
-    ModuleMeta(
         "fseventsd",
         True,
         True,
@@ -129,7 +124,7 @@ MODULES: tuple[ModuleMeta, ...] = (
         True,
         "Opt-in: threshold-driven disk, git-ignored worktree artifact, cache, and log janitor",
         "Prevents silent disk exhaustion via 3 pressure tiers with strict non-deletion guards (never touches "
-        "Docker containers/volumes or unignored files). Always run `preview` before enabling.",
+        "Docker data or files Git does not ignore). Always run `preview` before enabling.",
     ),
     ModuleMeta(
         "reaper",
@@ -138,7 +133,7 @@ MODULES: tuple[ModuleMeta, ...] = (
         True,
         "Opt-in: idle AI coding CLI reaper (+ optional GUI app/window cleanup)",
         "Stops genuinely idle AI coding CLIs using the most recent signal across session logs, TTY, and CPU "
-        "time; never kills tmux or active children. GUI cleanup is empty/opt-in by default.",
+        "time; never kills tmux or a session running a tool. GUI cleanup is empty/opt-in by default.",
     ),
     ModuleMeta(
         "pf",
@@ -147,7 +142,7 @@ MODULES: tuple[ModuleMeta, ...] = (
         False,
         "Opt-in: block LAN SSH/VNC via Apple PF anchor without touching /etc/pf.conf",
         "Blocks direct LAN port 22/5900 access while keeping Tailscale (utun*) and optional rescue_lan_ip open. "
-        "Requires verified Tailscale or rescue_lan_ip and supports timed automatic rollback.",
+        "Requires verified Tailscale or rescue_lan_ip and rolls back unless you confirm from a new connection.",
     ),
     ModuleMeta(
         "ssh",
@@ -169,7 +164,7 @@ MODULES: tuple[ModuleMeta, ...] = (
     ),
 )
 MODULE_MAP = {m.name: m for m in MODULES}
-MAINTENANCE_MODULES = ("bloat", "fseventsd", "tidy", "reaper")
+MAINTENANCE_MODULES = ("fseventsd", "tidy", "reaper")
 
 
 def select_modules(
@@ -221,80 +216,37 @@ def preflight_apply(selected: list[str], *, dry_run: bool) -> None:
             )
 
 
-def _tmux_has_active_sessions(tmux_bin: str | None = None) -> bool:
-    return tmux_has_active_sessions(tmux_bin, out_env_fn=_out_with_env)
-
-
 # ---------------------------------------------------------------------------
 # Apply handlers
 # ---------------------------------------------------------------------------
 
 def apply_power(_cfg: dict[str, Any], dry_run: bool) -> None:
-    pm_args = ["/usr/bin/pmset", "-a"]
-    for k, v in PMSET_SETTINGS.items():
-        pm_args += [k, str(v)]
-    if dry_run:
-        run_cmd(pm_args, sudo=True, dry_run=True)
-    else:
-        res = run_cmd(pm_args, sudo=True, dry_run=False, check=False)
-        if res.returncode != 0:
-            # Fall back to per-key pmset so one unsupported hardware key never aborts core power settings.
-            for k, v in PMSET_SETTINGS.items():
-                r_key = run_cmd(["/usr/bin/pmset", "-a", k, str(v)], sudo=True, dry_run=False, check=False)
-                if r_key.returncode != 0:
-                    if k in PMSET_CORE_KEYS:
-                        raise RuntimeError(f"pmset failed for required key {k}={v}: {(r_key.stderr or r_key.stdout).strip()}")
-                    print(f"  WARNING: pmset key {k}={v} not supported on this hardware; skipping.")
-    run_cmd(["/usr/sbin/systemsetup", "-setrestartpowerfailure", "on"], sudo=True, dry_run=dry_run)
+    # On a laptop, change the AC profile only, so it still sleeps on battery.
+    profile = "-c" if has_battery() else "-a"
+    batch = ["/usr/bin/pmset", profile, *(x for k, v in PMSET_SETTINGS.items() for x in (k, str(v)))]
+    if run_cmd(batch, sudo=True, dry_run=dry_run).returncode != 0:
+        # One key the hardware lacks rejects the whole batch, so retry key by key.
+        for k, v in PMSET_SETTINGS.items():
+            res = run_cmd(["/usr/bin/pmset", profile, k, str(v)], sudo=True)
+            if res.returncode == 0:
+                continue
+            if k in PMSET_CORE_KEYS:
+                raise RuntimeError(f"pmset failed for required key {k}={v}: {(res.stderr or res.stdout).strip()}")
+            print(f"  WARNING: pmset key {k}={v} not supported on this hardware; skipping.")
     run_cmd(["/usr/sbin/systemsetup", "-setrestartfreeze", "on"], sudo=True, dry_run=dry_run)
-    sw_plist = "/Library/Preferences/com.apple.SoftwareUpdate"
-    for key, val in (
-        ("AutomaticDownload", "false"),
-        ("AutomaticallyInstallMacOSUpdates", "false"),
-        ("CriticalUpdateInstall", "true"),
-        ("ConfigDataInstall", "true"),
-    ):
-        run_cmd(["/usr/bin/defaults", "write", sw_plist, key, "-bool", val], sudo=True, dry_run=dry_run, check=not dry_run)
+    for key, val in SOFTWARE_UPDATE_KEYS.items():
+        run_cmd(
+            ["/usr/bin/defaults", "write", SOFTWARE_UPDATE_PLIST, key, "-bool", "true" if val else "false"],
+            sudo=True, dry_run=dry_run, check=not dry_run,
+        )
 
 
 def apply_sysctl(cfg: dict[str, Any], dry_run: bool) -> None:
-    prefix = validate_label_prefix(cfg["label_prefix"])
-    sc = cfg["sysctl"]
-
-    # Clean up legacy separate limit.maxfiles daemon so it cannot race with sysctl at boot.
-    legacy_label = f"{prefix}.limit.maxfiles"
-    legacy_dest = Path("/Library/LaunchDaemons") / f"{legacy_label}.plist"
-    if not dry_run and legacy_dest.exists():
-        run_cmd(["launchctl", "bootout", f"system/{legacy_label}"], sudo=True, dry_run=False)
-        run_cmd(["rm", "-f", str(legacy_dest)], sudo=True, dry_run=False)
-
-    sc_plist = build_sysctl_plist(cfg)
-    sc_dest = Path("/Library/LaunchDaemons") / f"{sc_plist['Label']}.plist"
-    install_file(plistlib.dumps(sc_plist), sc_dest, mode=0o644, sudo=True, dry_run=dry_run)
-    bootstrap_daemon(sc_dest, sc_plist["Label"], dry_run=dry_run)
-
-    # Apply immediately in deterministic order: launchctl limit first, then sysctl -w
-    # (launchctl limit maxfiles overwrites kern.maxfilesperproc down to its soft limit).
-    lim_cmd = ["/bin/launchctl", "limit", "maxfiles", str(int(sc["launchd_maxfiles_soft"])), str(int(sc["maxfiles"]))]
-    sysctl_cmd = [
-        "/usr/sbin/sysctl",
-        "-w",
-        f"kern.ipc.somaxconn={int(sc['somaxconn'])}",
-        f"kern.maxfiles={int(sc['maxfiles'])}",
-        f"kern.maxfilesperproc={int(sc['maxfilesperproc'])}",
-    ]
-    if dry_run:
-        run_cmd(lim_cmd, sudo=True, dry_run=True)
-        run_cmd(sysctl_cmd, sudo=True, dry_run=True)
-    else:
-        res = run_cmd(lim_cmd, sudo=True, dry_run=False, check=False)
-        if res.returncode != 0:
-            print(
-                f"  WARNING: launchctl limit maxfiles was rejected by macOS/SIP "
-                f"({(res.stderr or res.stdout).strip() or f'rc={res.returncode}'}). "
-                f"Continuing with remaining modules; set SoftResourceLimits.NumberOfFiles per LaunchAgent if needed."
-            )
-        run_cmd(sysctl_cmd, sudo=True, dry_run=False, check=True)
+    plist = build_sysctl_plist(cfg)
+    dest = Path("/Library/LaunchDaemons") / f"{plist['Label']}.plist"
+    install_file(plistlib.dumps(plist), dest, mode=0o644, sudo=True, dry_run=dry_run)
+    # RunAtLoad applies the limits now and at every boot.
+    bootstrap_daemon(dest, plist["Label"], dry_run=dry_run)
 
 
 def apply_spotlight(cfg: dict[str, Any], dry_run: bool) -> None:
@@ -302,20 +254,6 @@ def apply_spotlight(cfg: dict[str, Any], dry_run: bool) -> None:
     dest = Path("/Library/LaunchDaemons") / f"{plist['Label']}.plist"
     install_file(plistlib.dumps(plist), dest, mode=0o644, sudo=True, dry_run=dry_run)
     bootstrap_daemon(dest, plist["Label"], dry_run=dry_run)
-    run_cmd(["/usr/bin/mdutil", "-a", "-i", "off"], sudo=True, dry_run=dry_run)
-    run_cmd(["/usr/bin/mdutil", "-X", "/System/Volumes/Data"], sudo=True, dry_run=dry_run)
-
-
-def apply_bloat(cfg: dict[str, Any], dry_run: bool) -> None:
-    home = Path.home()
-    prefix = validate_label_prefix(cfg["label_prefix"])
-    script_dest = home / ".local/bin" / f"{prefix}-headless-harden"
-    install_file((SCRIPTS_DIR / "headless-harden.sh").read_bytes(), script_dest, mode=0o755, sudo=False, dry_run=dry_run)
-    plist = build_bloat_plist(cfg, str(script_dest))
-    plist_dest = home / "Library/LaunchAgents" / f"{plist['Label']}.plist"
-    install_file(plistlib.dumps(plist), plist_dest, mode=0o644, sudo=False, dry_run=dry_run)
-    bootstrap_agent(plist_dest, plist["Label"], dry_run=dry_run)
-    run_cmd([str(script_dest)], dry_run=dry_run)
 
 
 def apply_ui(_cfg: dict[str, Any], dry_run: bool) -> None:
@@ -364,81 +302,87 @@ def apply_reaper(cfg: dict[str, Any], dry_run: bool) -> None:
     bootstrap_agent(plist_dest, plist["Label"], dry_run=dry_run)
 
 
-def apply_pf(cfg: dict[str, Any], dry_run: bool, *, rollback_seconds: int = 0) -> None:
-    from .inspect import _detect_tailscale
+def _pf_rollback_script(plist_dest: Path, label: str, anchor: str, anchor_file: Path) -> str:
+    """Shell commands that return to the previous anchor, or remove everything when there was none."""
+    rules, previous, daemon = (shlex.quote(str(p)) for p in (anchor_file, f"{anchor_file}.prev", plist_dest))
+    return (
+        f"if [ -e {previous} ]; then mv -f {previous} {rules}; /sbin/pfctl -a {anchor} -f {rules}; "
+        f"else /sbin/pfctl -a {anchor} -F all; /bin/launchctl bootout system/{label}; rm -f {daemon} {rules}; fi"
+    )
+
+
+def _confirm_within(seconds: int) -> bool:
+    print(
+        f"  PF rules loaded. Open a NEW connection to this Mac, then press ENTER here within {seconds}s to keep them. "
+        "Otherwise they are removed automatically, even if this terminal closes.",
+        flush=True,
+    )
+    ready, _, _ = select.select([sys.stdin], [], [], seconds)
+    # EOF (Ctrl-D, closed terminal) reads as "" and must not confirm.
+    return bool(ready) and sys.stdin.readline() != ""
+
+
+def apply_pf(cfg: dict[str, Any], dry_run: bool, *, rollback_seconds: int = PF_ROLLBACK_SECONDS) -> None:
+    from .inspect import _detect_tailscale, is_valid_rescue_lan_ip
 
     prefix = validate_label_prefix(cfg["label_prefix"])
-    rescue = str(cfg["pf"].get("rescue_lan_ip", "")).strip()
-    if not dry_run and not rescue and not _detect_tailscale()["active"]:
-        raise RuntimeError(
-            "Refusing to enable PF LAN blocking: Tailscale is not active and pf.rescue_lan_ip is empty. "
-            "Set pf.rescue_lan_ip or connect Tailscale first."
-        )
-    anchor_file = Path("/etc/pf.anchors") / f"{prefix}.lan"
-    rules = render_pf_anchor(cfg).encode("utf-8")
-    install_file(rules, anchor_file, mode=0o644, sudo=True, dry_run=dry_run)
     if not dry_run:
-        run_cmd(["/sbin/pfctl", "-nf", str(anchor_file)], sudo=True, check=True)
+        rescue = cfg["pf"]["rescue_lan_ip"].strip()
+        client = os.environ.get("SSH_CLIENT", "").split(" ")[0]
+        if is_valid_rescue_lan_ip(client) and not (
+            rescue and ipaddress.ip_address(client) in ipaddress.ip_network(rescue, strict=False)
+        ):
+            raise RuntimeError(
+                f"Refusing to enable PF LAN blocking: this SSH session comes from the LAN ({client}) and would be cut. "
+                "Reconnect through Tailscale, or set pf.rescue_lan_ip to that address."
+            )
+        if not rescue and not _detect_tailscale()["active"]:
+            raise RuntimeError(
+                "Refusing to enable PF LAN blocking: Tailscale is not active and pf.rescue_lan_ip is empty. "
+                "Set pf.rescue_lan_ip or connect Tailscale first."
+            )
+        if rollback_seconds > 0 and not sys.stdin.isatty():
+            raise RuntimeError(
+                "PF confirmation needs an interactive terminal (`ssh -t`). "
+                "Pass --pf-rollback-seconds 0 only if you have physical access to this Mac."
+            )
+    anchor, anchor_file = pf_anchor_name(prefix), Path("/etc/pf.anchors") / f"{prefix}.lan"
     plist = build_pf_plist(cfg, str(anchor_file))
     plist_dest = Path("/Library/LaunchDaemons") / f"{plist['Label']}.plist"
-    install_file(plistlib.dumps(plist), plist_dest, mode=0o644, sudo=True, dry_run=dry_run)
+    rules = render_pf_anchor(cfg).encode("utf-8")
+    rollback = _pf_rollback_script(plist_dest, plist["Label"], anchor, anchor_file)
 
-    if rollback_seconds <= 0 or dry_run:
-        bootstrap_daemon(plist_dest, plist["Label"], dry_run=dry_run)
-        return
+    def as_root(*cmd: str) -> None:
+        run_cmd(list(cmd), sudo=True, dry_run=dry_run, check=not dry_run)
 
-    anchor = pf_anchor_name(prefix)
-    prev_hup = signal.getsignal(signal.SIGHUP)
-    hup_received = False
-
-    def _on_hup(_signum: int, _frame: Any) -> None:
-        nonlocal hup_received
-        hup_received = True
-
-    signal.signal(signal.SIGHUP, _on_hup)
-    confirmed = False
+    with tempfile.NamedTemporaryFile() as candidate:
+        candidate.write(rules)
+        candidate.flush()
+        as_root("/sbin/pfctl", "-nf", candidate.name)
+    previous, pending = f"{anchor_file}.prev", f"{anchor_file}.pending"
+    as_root("rm", "-f", previous)
+    if anchor_file.exists():
+        as_root("cp", "-p", str(anchor_file), previous)
+    if rollback_seconds > 0:
+        # A detached root process owns the rollback, so losing this terminal or its sudo ticket cannot lock you out.
+        # It acts unless the confirmation removed the `pending` marker.
+        quoted = shlex.quote(pending)
+        watchdog = f"sleep {rollback_seconds + 3}; if [ -e {quoted} ]; then {rollback}; rm -f {quoted}; fi"
+        as_root("touch", pending)
+        as_root("/bin/sh", "-c", f"nohup /bin/sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 &")
     try:
-        bootstrap_daemon(plist_dest, plist["Label"], dry_run=False)
-        prompt_ok = True
-        try:
-            print(
-                f"  PF rules loaded. Verify connectivity in another session, then press ENTER within "
-                f"{int(rollback_seconds)}s to KEEP the rules (otherwise PF anchor and daemon will be rolled back)...",
-                flush=True,
-            )
-        except OSError:
-            prompt_ok = False
-        if prompt_ok and not hup_received and sys.stdin.isatty():
-            ready, _, _ = select.select([sys.stdin], [], [], int(rollback_seconds))
-            if ready and not hup_received:
-                line = sys.stdin.readline()
-                # Only an actual newline (ENTER) confirms; EOF / Ctrl-D returns "" and must roll back.
-                if line != "":
-                    confirmed = True
-    except (OSError, KeyboardInterrupt):
-        confirmed = False
-    finally:
-        signal.signal(signal.SIGHUP, prev_hup)
-    if not confirmed:
-        # Execute rollback BEFORE writing to stdout — after SIGHUP/PTY close, print() raises OSError(EIO).
-        rb_errors: list[str] = []
-        for label_step, cmd in (
-            ("pfctl flush", ["/sbin/pfctl", "-a", anchor, "-F", "all"]),
-            ("launchctl bootout", ["launchctl", "bootout", f"system/{plist['Label']}"]),
-            ("remove files", ["rm", "-f", str(plist_dest), str(anchor_file)]),
-        ):
-            res = run_cmd(cmd, sudo=True)
-            if res.returncode != 0:
-                rb_errors.append(f"{label_step}: {(res.stderr or res.stdout).strip() or f'rc={res.returncode}'}")
-        if rb_errors:
-            _safe_print(f"  PF rollback encountered errors: {'; '.join(rb_errors)}")
-            raise RuntimeError(
-                "PF confirmation timed out AND automatic rollback had errors "
-                f"({'; '.join(rb_errors)}). Manually run: sudo pfctl -a {anchor} -F all"
-            )
-        _safe_print("  No confirmation received — PF anchor and LaunchDaemon rolled back cleanly.")
-        raise RuntimeError("PF rules rolled back because connectivity was not confirmed in time.")
-    _safe_print("  PF rules confirmed and kept active.")
+        install_file(rules, anchor_file, mode=0o644, sudo=True, dry_run=dry_run)
+        install_file(plistlib.dumps(plist), plist_dest, mode=0o644, sudo=True, dry_run=dry_run)
+        bootstrap_daemon(plist_dest, plist["Label"], dry_run=dry_run)
+    except RuntimeError:
+        run_cmd(["/bin/sh", "-c", f"{rollback}; rm -f {shlex.quote(pending)}"], sudo=True)
+        raise
+    if dry_run or rollback_seconds <= 0:
+        return
+    if not _confirm_within(rollback_seconds):
+        raise RuntimeError("Not confirmed in time: the previous PF state comes back within a few seconds.")
+    as_root("rm", "-f", pending, previous)
+    print("  PF rules confirmed.")
 
 
 def apply_ssh(cfg: dict[str, Any], dry_run: bool) -> None:
@@ -501,9 +445,9 @@ def apply_tmux(cfg: dict[str, Any], dry_run: bool) -> None:
     install_file(plist_bytes, plist_dest, mode=0o644, sudo=False, dry_run=dry_run)
     if not dry_run:
         rc_loaded, _ = _out(["/bin/launchctl", "print", domain_target])
-        if rc_loaded == 0 and _tmux_has_active_sessions(tmux_path):
+        if rc_loaded == 0 and tmux_sessions_active(tmux_path) is not False:
             print(
-                f"  Updated {plist_dest} without restarting {domain_target} because live tmux sessions are active. "
+                f"  Updated {plist_dest} without restarting {domain_target} because tmux sessions may be live. "
                 f"New settings take effect after reboot or manual `launchctl kickstart -k {domain_target}`."
             )
             return
@@ -514,7 +458,6 @@ APPLY_HANDLERS = {
     "power": apply_power,
     "sysctl": apply_sysctl,
     "spotlight": apply_spotlight,
-    "bloat": apply_bloat,
     "ui": apply_ui,
     "fseventsd": apply_fseventsd,
     "git": apply_git,
@@ -526,115 +469,76 @@ APPLY_HANDLERS = {
 }
 
 
-def uninstall_all(
-    cfg: dict[str, Any],
-    *,
-    dry_run: bool,
-    re_enable_spotlight: bool,
-    restore_backup: bool = False,
-) -> list[str]:
-    """Remove installed LaunchDaemons, LaunchAgents, PF/SSH configs, and scripts. Returns list of errors."""
+def _unload(domain: str, label: str, *, sudo: bool, dry_run: bool) -> str | None:
+    """Boot a service out and return an error message if it is still loaded afterwards."""
+    target = f"{domain}/{label}"
+    if not dry_run and _out(["/bin/launchctl", "print", target])[0] != 0:
+        return None
+    res = run_cmd(["/bin/launchctl", "bootout", target], sudo=sudo, dry_run=dry_run)
+    if dry_run:
+        return None
+    for _ in range(20):  # bootout returns before launchd has finished stopping the job.
+        if _out(["/bin/launchctl", "print", target])[0] != 0:
+            return None
+        time.sleep(0.25)
+    return f"{target} is still loaded: {(res.stderr or res.stdout).strip()}"
+
+
+def uninstall_all(cfg: dict[str, Any], *, dry_run: bool, restore: bool = False) -> list[str]:
+    """Remove everything `apply` installed and return the list of errors."""
     prefix = validate_label_prefix(cfg["label_prefix"])
-    uid = os.getuid()
     home = Path.home()
     errors: list[str] = []
 
-    def checked_rm_file(path: Path, *, sudo: bool) -> None:
-        if path.exists() or path.is_symlink() or dry_run:
+    def remove_file(path: Path, *, sudo: bool) -> None:
+        if path.exists() or path.is_symlink():
             res = run_cmd(["rm", "-f", str(path)], sudo=sudo, dry_run=dry_run)
-            if not dry_run and res.returncode != 0:
+            if res.returncode != 0:
                 errors.append(f"failed to remove {path}: {(res.stderr or res.stdout).strip()}")
 
-    def checked_cmd(args: list[str], *, sudo: bool = False, label: str = "") -> None:
-        res = run_cmd(args, sudo=sudo, dry_run=dry_run)
-        if not dry_run and res.returncode != 0:
-            desc = label or " ".join(args)
-            errors.append(f"failed ({desc}): {(res.stderr or res.stdout).strip()}")
+    def unload(domain: str, label: str, plist_dir: Path, *, sudo: bool) -> None:
+        plist = plist_dir / f"{label}.plist"
+        if dry_run and not plist.exists():
+            return
+        error = _unload(domain, label, sudo=sudo, dry_run=dry_run)
+        if error:
+            errors.append(error)
+        remove_file(plist, sudo=sudo)
 
-    daemons = (
-        f"{prefix}.sysctl",
-        f"{prefix}.limit.maxfiles",
-        f"{prefix}.headless-boot",
-        f"{prefix}.fseventsd-recycle",
-        f"{prefix}.pf",
-    )
-    agents = (
-        f"{prefix}.headless-harden",
-        f"{prefix}.agent-tidy",
-        f"{prefix}.agent-reaper",
-        f"{prefix}.tmux",
-    )
-    for label in daemons:
-        p = Path("/Library/LaunchDaemons") / f"{label}.plist"
-        run_cmd(["launchctl", "bootout", f"system/{label}"], sudo=True, dry_run=dry_run)
-        checked_rm_file(p, sudo=True)
+    for name in ("sysctl", "headless-boot", "fseventsd-recycle", "pf"):
+        unload("system", f"{prefix}.{name}", Path("/Library/LaunchDaemons"), sudo=True)
 
-    for label in agents:
-        p = home / "Library/LaunchAgents" / f"{label}.plist"
-        if label == f"{prefix}.tmux" and not dry_run and _tmux_has_active_sessions():
-            rc_t, _ = _out(["/bin/launchctl", "print", f"gui/{uid}/{label}"])
-            if rc_t == 0:
-                print(
-                    f"  Skipping `launchctl bootout gui/{uid}/{label}` because live tmux sessions are active. "
-                    f"Removed plist only; run `launchctl bootout gui/{uid}/{label}` after closing your tmux sessions."
-                )
-                checked_rm_file(p, sudo=False)
-                continue
-        run_cmd(["launchctl", "bootout", f"gui/{uid}/{label}"], dry_run=dry_run)
-        checked_rm_file(p, sudo=False)
+    gui, agents_dir = f"gui/{os.getuid()}", home / "Library/LaunchAgents"
+    for name in ("agent-tidy", "agent-reaper"):
+        unload(gui, f"{prefix}.{name}", agents_dir, sudo=False)
+    tmux_label = f"{prefix}.tmux"
+    if not dry_run and _out(["/bin/launchctl", "print", f"{gui}/{tmux_label}"])[0] == 0 and tmux_sessions_active() is not False:
+        print(
+            f"  Kept {tmux_label} running because tmux sessions may be live; it will not start again after a reboot. "
+            f"To stop it now: launchctl bootout {gui}/{tmux_label}"
+        )
+        remove_file(agents_dir / f"{tmux_label}.plist", sudo=False)
+    else:
+        unload(gui, tmux_label, agents_dir, sudo=False)
 
     anchor_file = Path("/etc/pf.anchors") / f"{prefix}.lan"
-    if anchor_file.exists() or dry_run:
-        run_cmd(["/sbin/pfctl", "-a", pf_anchor_name(prefix), "-F", "all"], sudo=True, dry_run=dry_run)
-        checked_rm_file(anchor_file, sudo=True)
+    if anchor_file.exists():
+        res = run_cmd(["/sbin/pfctl", "-a", pf_anchor_name(prefix), "-F", "all"], sudo=True, dry_run=dry_run)
+        if res.returncode != 0:
+            errors.append(f"failed to flush PF rules: {(res.stderr or res.stdout).strip()}")
+    remove_file(anchor_file, sudo=True)
+    for suffix in ("prev", "pending"):
+        remove_file(Path(f"{anchor_file}.{suffix}"), sudo=True)
+    remove_file(Path("/etc/ssh/sshd_config.d") / f"050-{prefix}.conf", sudo=True)
 
-    checked_rm_file(Path("/etc/ssh/sshd_config.d") / f"050-{prefix}.conf", sudo=True)
-
-    # NEVER `rm -rf` a directory under /Library/Application Support: delete ONLY our installed script,
-    # then attempt `rmdir` which safely fails if any unrelated file exists.
     support_dir = root_support_dir(prefix)
-    checked_rm_file(support_dir / "fseventsd-recycle", sudo=True)
-    if support_dir.is_dir() or dry_run:
-        run_cmd(["rmdir", str(support_dir)], sudo=True, dry_run=dry_run)
-
-    for suffix in ("headless-harden", "tidy", "reaper"):
-        checked_rm_file(home / ".local/bin" / f"{prefix}-{suffix}", sudo=False)
-
+    remove_file(support_dir / "fseventsd-recycle", sudo=True)
+    if support_dir.is_dir():
+        run_cmd(["rmdir", str(support_dir)], sudo=True, dry_run=dry_run)  # Fails safely if anything else is in it.
+    for suffix in ("tidy", "reaper"):
+        remove_file(home / ".local/bin" / f"{prefix}-{suffix}", sudo=False)
     remove_zshenv_homebrew_block(home, dry_run=dry_run)
 
-    if restore_backup:
-        errors.extend(
-            restore_baseline_backup(
-                cfg,
-                dry_run=dry_run,
-                run_cmd_fn=run_cmd,
-                out_fn=_out,
-                backup_path_fn=backup_path,
-            )
-        )
-
-    if re_enable_spotlight:
-        checked_cmd(["/usr/bin/mdutil", "-a", "-i", "on"], sudo=True, label="mdutil -a -i on")
-
+    if restore:
+        errors += restore_backup(cfg, dry_run=dry_run)
     return errors
-
-
-__all__ = [
-    "APPLY_HANDLERS",
-    "BLOAT_AGENTS",
-    "CHECK_HANDLERS",
-    "MAINTENANCE_MODULES",
-    "MODULE_MAP",
-    "MODULES",
-    "ModuleMeta",
-    "SCRIPTS_DIR",
-    "apply_pf",
-    "apply_ssh",
-    "apply_tmux",
-    "backup_path",
-    "check_tmux",
-    "preflight_apply",
-    "save_baseline_backup",
-    "select_modules",
-    "uninstall_all",
-]

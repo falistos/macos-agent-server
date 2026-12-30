@@ -9,7 +9,7 @@ The goal is a Mac that comes back on its own after a power cut. The owner decide
 
 ## Guardrails
 
-- **Consent:** enable an opt-in module (`bloat`, `fseventsd`, `tidy`, `reaper`, `tmux`, `pf`, `ssh`) only after the owner says yes to that module.
+- **Consent:** enable an opt-in module (`fseventsd`, `tidy`, `reaper`, `tmux`, `pf`, `ssh`) only after the owner says yes to that module.
 - **Trade-off first:** before anyone touches FileVault, Automatic Login, Screen Lock, SSH, PF, or MDM, explain what the change fixes and what it exposes.
 - **Normal user:** run the CLI as the Mac's normal user, never `sudo ./macos-agent-server`. It calls `sudo` itself where needed (`apply` and `bootstrap` refuse root).
 - **Keep a way in:** restart `tailscaled` remotely only with a tested rescue path (a verified `pf.rescue_lan_ip`, or someone at the Mac).
@@ -41,8 +41,8 @@ Report every entry in `warnings` and every `readiness` item at `warn`, with its 
 
 These values change the plan:
 
-- `hardware.has_battery` is true: recommend `--skip power`.
-- `boot.gui_session_available` is false: `bloat`, `tidy`, `reaper`, and `tmux` cannot load until someone logs in at the console or through Screen Sharing.
+- `hardware.has_battery` is true: `power` changes the AC profile only. Ask whether this laptop should stay awake while plugged in.
+- `boot.gui_session_available` is false: `tidy`, `reaper`, and `tmux` cannot load until someone logs in at the console or through Screen Sharing.
 - `boot.sudo_noninteractive` is false and you have no TTY: you can apply only modules without sudo (`--only ui,git`, plus agreed user modules). Give the owner the exact command for the rest.
 
 The CLI automates six of these via explicit opt-in `bootstrap` flags (always preview with `--dry-run` first, after owner consent):
@@ -65,7 +65,7 @@ Done when every `warn` is resolved or explicitly declined by the owner.
 Review the detected disk thresholds, `checkout_roots`, `worktree_roots`, and `pf.interfaces` with the owner, then check:
 
 - `pf.rescue_lan_ip` is pre-filled with your client's address when you run this over LAN SSH. Keep it only if that address is stable.
-- `unquarantine_casks: "off"`, `docker_builder_prune: false`, `trim_all_user_logs: false`, and empty `ephemeral_gui_apps` / `window_close_apps` are the safe defaults. Change one only at the owner's request; the GUI lists suit only a dedicated Mac running Computer Use.
+- `trim_all_user_logs: false` and empty `ephemeral_gui_apps` / `window_close_apps` are the safe defaults. Change one only at the owner's request; the GUI lists suit only a dedicated Mac running Computer Use.
 - `tidy.ntfy_url` sends the hostname and the 8 largest `~/` directory names to that URL. Use a private, authenticated topic.
 
 Done when the owner has approved `config.json`.
@@ -86,14 +86,13 @@ Then get a decision on each line:
 | Module | Selected by | Tell the owner |
 | --- | --- | --- |
 | `power`, `sysctl`, `spotlight`, `ui`, `git` | default | Spotlight search stops working; macOS upgrades become manual; the console stops locking when idle. Drop any with `--skip`. |
-| `bloat` | `--include-maintenance` | Breaks Photos, iCloud Photos, Siri, Screen Time, and Apple Intelligence. Dedicated servers only. |
 | `fseventsd` | `--include-maintenance` | Root watchdog that restarts `fseventsd` after two readings above 1 GiB; file watchers may need a restart. |
 | `tidy`, `reaper` | `--include-maintenance` | The preview output. |
 | `tmux` | `--include-tmux` | Keeps shared panes alive when an agent session exits. Needs `tmux` installed. |
 | `ssh` | `--include-ssh` | Ends password logins. Only after a key login has been tested. |
-| `pf` | `--include-pf` | Blocks LAN SSH and Screen Sharing. Only with Tailscale active or a verified `pf.rescue_lan_ip`, and with `--pf-rollback-seconds 60` in an interactive terminal. |
+| `pf` | `--include-pf` | Blocks LAN SSH and Screen Sharing. Only with Tailscale active or a verified `pf.rescue_lan_ip`, from a session the rules will not cut, in an interactive terminal: the owner must confirm within 60 seconds. |
 
-`--include-maintenance` selects all four of its modules; remove the declined ones with `--skip`. `--only a,b` ignores the `--include-*` flags.
+`--include-maintenance` selects all three of its modules; remove the declined ones with `--skip`. `--only a,b` ignores the `--include-*` flags.
 
 Offer MDM only if the owner wants fewer privacy prompts and notifications (`mdm/nanomdm-docker/README.md`).
 
@@ -111,7 +110,7 @@ Done when every opt-in module has a yes or a no.
 
 Leave `ssh` and `pf` for last, one at a time, following "SSH and PF lockdown" in `docs/SETUP-GUIDE.md`. Finish with one `check --json` whose selection covers everything applied.
 
-Without passwordless `sudo`, `check` reports `pf.loaded_rules` as failed and omits `ssh.effective_config`. Have the owner run `check` in a terminal after `sudo -v`.
+Without passwordless `sudo`, `check` reports `pf.loaded_rules` and `ssh.effective_config` as failed. Have the owner run `check` in a terminal after `sudo -v`.
 
 Done when `failed` is `0`, or you have explained each failure to the owner.
 
@@ -123,4 +122,4 @@ Report:
 
 - manual settings done and declined, with the trade-off of each;
 - modules applied and skipped, the `check --json` result, and whether the drill ran;
-- the rollback command: `./macos-agent-server uninstall --restore --re-enable-spotlight --config config.json` (preview it with `--dry-run`).
+- the rollback command: `./macos-agent-server uninstall --restore --config config.json` (preview it with `--dry-run`).

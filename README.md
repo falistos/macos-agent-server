@@ -35,8 +35,8 @@ Out of the box, macOS behaves like a consumer laptop, not a 24/7 headless server
 | --- | --- |
 | Sleep, Power Nap, and auto-reboots interrupt SSH & long agent runs | `pmset` 24/7 uptime + freeze/power-loss auto-reboot + manual OS upgrades (XProtect kept on) |
 | Default socket backlog (`128`) & `launchctl` soft file limit (`256`) choke parallel builds | `RunAtLoad` LaunchDaemons raise kernel `sysctl` and attempt `launchctl limit maxfiles` |
-| Recent macOS releases re-enable Spotlight & reset `launchctl disable` on reboot | Boot LaunchDaemon (`mdutil`) + optional login LaunchAgent (`bloat`) re-enforce every restart |
-| Disk fills up from `/tmp`, git-ignored worktree artifacts, package caches, and logs | Opt-in 3-tier janitor (`tidy`) with strict non-deletion guards + `preview` command |
+| Spotlight indexes every temporary worktree | Turns indexing off on every volume, again at each boot for new disks |
+| Disk fills up from `/tmp`, git-ignored worktree artifacts, package caches, and logs | Opt-in 3-tier janitor (`tidy`) that keeps unpushed work and `.env` files + `preview` command |
 | Abandoned AI CLIs pile up across tmux/SSH sessions | Opt-in `reaper` for major CLIs (latest log/TTY/CPU signal) + optional `tmux` LaunchAgent |
 | TCC privacy popups & Notification Center banners interrupt unattended hosts | Role-scoped `mdm-profiles` generator + multi-arch NanoMDM Docker setup |
 
@@ -122,12 +122,13 @@ cd macos-agent-server
 ./macos-agent-server apply --dry-run --config config.json
 ./macos-agent-server apply --config config.json
 
-# 3. Optional: preview tidy/reaper targets before opting into maintenance modules
+# 3. Optional: preview tidy/reaper targets, then opt in to the ones you want
 ./macos-agent-server preview --config config.json
-./macos-agent-server apply --include-maintenance --config config.json
+./macos-agent-server apply --only tidy,reaper --config config.json
 
-# 4. Audit live state anytime (pass the same flags you applied)
+# 4. Audit live state anytime (pass the same module flags you applied)
 ./macos-agent-server check --config config.json
+./macos-agent-server check --only tidy,reaper --config config.json
 ```
 
 ---
@@ -138,16 +139,15 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 
 | Module | Sudo | Default | Summary & Rationale |
 | --- | :---: | :---: | --- |
-| [`power`](docs/RATIONALE.md#power) | Yes | **Yes** | 24/7 `pmset`, auto-reboot on freeze/power loss, manual OS upgrades (XProtect kept on) |
+| [`power`](docs/RATIONALE.md#power) | Yes | **Yes** | 24/7 `pmset` (AC profile only on laptops), auto-reboot on freeze/power loss, manual OS upgrades (XProtect kept on) |
 | [`sysctl`](docs/RATIONALE.md#sysctl) | Yes | **Yes** | Raises kernel `somaxconn=2048`, `maxfiles=524288`, `maxfilesperproc=262144` + `launchctl limit maxfiles` |
-| [`spotlight`](docs/RATIONALE.md#spotlight) | Yes | **Yes** | Disables Spotlight and re-enforces via boot LaunchDaemon |
+| [`spotlight`](docs/RATIONALE.md#spotlight) | Yes | **Yes** | Disables Spotlight indexing now and at every boot |
 | [`ui`](docs/RATIONALE.md#ui) | No | **Yes** | Disables animations, CrashReporter popups, screensaver (`-currentHost`), network/USB `.DS_Store` |
 | [`git`](docs/RATIONALE.md#git) | No | **Yes** | `core.fsmonitor=false`, `core.untrackedcache=true`, `core.commitgraph=true` |
-| [`bloat`](docs/RATIONALE.md#bloat) | No | Opt-in | Re-disables 24 Apple consumer/Photos/Siri/Screen Time/AI agents at every login |
 | [`fseventsd`](docs/RATIONALE.md#fseventsd) | Yes | Opt-in | Root LaunchDaemon (in `/Library/Application Support/`) recycling `fseventsd` after 2 readings > 1 GiB |
-| [`tidy`](docs/RATIONALE.md#tidy) | No | Opt-in | 3-tier disk janitor with strict non-deletion guards (never prunes containers/volumes; run `preview` first) |
+| [`tidy`](docs/RATIONALE.md#tidy) | No | Opt-in | 3-tier disk janitor; never touches Docker data (run `preview` first) |
 | [`reaper`](docs/RATIONALE.md#reaper) | No | Opt-in | Idle AI CLI reaper (Claude, Codex, Gemini, OpenCode, Aider, Cursor, Copilot) + opt-in GUI cleanup |
-| [`pf`](docs/RATIONALE.md#pf) | Yes | Opt-in | Blocks LAN SSH/VNC via `com.apple/250.*` anchor; requires Tailscale or `rescue_lan_ip` + `--pf-rollback-seconds` |
+| [`pf`](docs/RATIONALE.md#pf) | Yes | Opt-in | Blocks LAN SSH/VNC via a `com.apple/250.*` anchor; rolls back unless you confirm within 60 s |
 | [`ssh`](docs/RATIONALE.md#ssh) | Yes | Opt-in | Key-only SSH drop-in (`/etc/ssh/sshd_config.d/050-<prefix>.conf`), `ssh-keygen -lf` + `StrictModes` + `sshd -t` |
 | [`tmux`](docs/RATIONALE.md#tmux) | No | Opt-in | LaunchAgent keeping the default `tmux` server outside agent session trees (`ProcessType=Interactive`) |
 
@@ -155,12 +155,13 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 
 ## Safety Guards & Apple Limits
 
-- **`tidy`:** fail-safe on `lsof` errors, protects mounted volumes, keeps git repos with unpushed work / stashes / dirty files / `.env*` indefinitely, deletes worktree build dirs only when `git check-ignore` matches and untracked, never prunes containers/volumes or Podman (`docker_builder_prune` and `unquarantine_casks` are off by default). Full details in [`docs/RATIONALE.md#tidy`](docs/RATIONALE.md#tidy).
-- **`reaper`:** own UID only, PID-reuse safe (`lstart`), combines native session logs + TTY + CPU using `max()`, protects MCP servers, IDE supervisors, and active child processes; GUI cleanup is opt-in and skipped during Screen Sharing or active HID/lock. Full details in [`docs/RATIONALE.md#reaper`](docs/RATIONALE.md#reaper).
+- **`tidy`:** skips anything it cannot check with `lsof`; keeps mounted volumes, `.env*` files, and git repos with unpushed, stashed, dirty, or git-ignored local data; deletes a worktree build directory only when it is untracked, git-ignored, and idle. Full details in [`docs/RATIONALE.md#tidy`](docs/RATIONALE.md#tidy).
+- **`reaper`:** own processes only, PID-reuse safe; takes the latest of session log, TTY, CPU, and tool activity; keeps the process when a probe fails; protects MCP servers and IDE supervisors. GUI cleanup is opt-in and skipped during Screen Sharing or recent input. Full details in [`docs/RATIONALE.md#reaper`](docs/RATIONALE.md#reaper).
 
 <details>
 <summary><strong>Apple hard limits (what no script can bypass)</strong></summary>
 
+- **Built-in agents (Photos analysis, Siri, Apple Intelligence, widgets):** with SIP on, no script can keep them off. macOS restarts them within a minute and clears `launchctl disable` at every boot, so this tool does not pretend to. See [what we tested](docs/RATIONALE.md#not-included).
 - **Screen Recording (`ScreenCapture`) & Input Monitoring (`ListenEvent`):** Apple only permits `Authorization: AllowStandardUserToSetSystemService` in MDM PPPC (`Allowed: true` fails with `NSPOSIXErrorDomain Code=22`). A local user toggles the permission once in System Settings.
 - **FileVault & automatic login:** with FileVault enabled, unattended power-loss reboots pause at the pre-boot unlock screen (macOS 26+ Apple Silicon supports password-based pre-boot SSH unlock). `inspect --readiness` audits both states and `bootstrap` offers explicit interactive TTY flags (`--disable-filevault`, `--auto-login`, `--disable-screen-lock`) without ever touching passwords in code.
 - **Unsupervised Macs** reject `com.apple.applicationaccess` AI restriction payloads (`CPProfileManager 134030`).
@@ -185,11 +186,11 @@ See [`mdm/nanomdm-docker/README.md`](mdm/nanomdm-docker/README.md) for the multi
 
 ## Uninstall & Restore
 
-Before its first modification, `apply` saves your previous `pmset`, UI `defaults`, `SoftwareUpdate`, and `git` settings to `~/.local/state/<prefix>-backup.json`.
+The first time you apply `power`, `spotlight`, `ui`, or `git`, their previous settings are saved to `~/.local/state/<prefix>-backup.json`. `uninstall` removes everything `apply` installed; `--restore` also puts those settings back. Kernel limits return to stock at the next reboot. `uninstall` does not undo `bootstrap` changes, except the `~/.zshenv` block.
 
 ```bash
-./macos-agent-server uninstall --dry-run --restore --re-enable-spotlight --config config.json
-./macos-agent-server uninstall --restore --re-enable-spotlight --config config.json
+./macos-agent-server uninstall --dry-run --restore --config config.json
+./macos-agent-server uninstall --restore --config config.json
 ```
 
 ---

@@ -36,13 +36,13 @@ Wi-Fi can drop or fail to reconnect with nobody there to fix it.
 
 ### Automatic Login (`auto_login`, `gui_session`)
 
-Requires FileVault off. Interactive TTY (runs `sudo sysadminctl -autologin set -userName <user> -password - interactive`):
+Requires FileVault off. Interactive TTY (runs `sudo sysadminctl -autologin set -userName <user> -password -`):
 
 ```bash
 ./macos-agent-server bootstrap --auto-login
 ```
 
-- **Why:** user LaunchAgents (`bloat`, `tidy`, `reaper`, `tmux`), login items such as OrbStack, and GUI automation start only once a user has logged in.
+- **Why:** user LaunchAgents (`tidy`, `reaper`, `tmux`), login items such as OrbStack, and GUI automation start only once a user has logged in.
 - **Trade-off:** anyone with a display and keyboard gets an unlocked desktop.
 
 ### Screen Lock (`screen_lock`)
@@ -117,16 +117,7 @@ An agent without a terminal needs it to apply root modules and fully check `pf` 
 
 Open each login item (OrbStack, Docker, desktop agents) once through Screen Sharing so Gatekeeper approves it. Until then it can hang after a reboot.
 
-Homebrew 7 quarantines every cask it downloads. If an app stays quarantined after you open it, check its signature, then swap in a clean copy:
-
-```bash
-codesign -dvv /Applications/OrbStack.app   # confirm the developer before continuing
-ditto /Applications/OrbStack.app /Applications/OrbStack-clean.app
-xattr -dr com.apple.quarantine /Applications/OrbStack-clean.app
-rm -rf /Applications/OrbStack.app && mv /Applications/OrbStack-clean.app /Applications/OrbStack.app
-```
-
-CLI casks such as `codex` can hang silently for the same reason. Clear them by hand, or set `tidy.unquarantine_casks` to `"auto"`, which removes the Gatekeeper check on Homebrew CLI casks.
+Homebrew 7 quarantines every cask it downloads, so a CLI cask such as `codex` can also hang silently. Run it once from Screen Sharing, or check its signature with `codesign -dvv <path>` and clear the flag with `xattr -dr com.apple.quarantine <path>`.
 
 ### External Disks
 
@@ -159,12 +150,12 @@ Open a new SSH session before continuing.
 
 ```bash
 ./macos-agent-server apply --dry-run --only pf --config config.json
-./macos-agent-server apply --only pf --pf-rollback-seconds 60 --config config.json
+./macos-agent-server apply --only pf --config config.json
 ```
 
-Open a new SSH session over Tailscale, or from the rescue address, then press Enter in the first terminal within 60 seconds. Otherwise the rules are removed, including when the first session disconnects. The confirmation needs an interactive terminal: without one, the rules are removed immediately and the command fails.
+Run it from a Tailscale or rescue-address session: a plain LAN session would be cut, so it is refused. Open a second session the same way, then press Enter in the first terminal within 60 seconds. Otherwise the previous state comes back, even if the terminal is gone.
 
-**3. Verify.** `check` does not accept `--pf-rollback-seconds`.
+**3. Verify.**
 
 ```bash
 ./macos-agent-server check --only ssh,pf --config config.json

@@ -1,9 +1,15 @@
 __pycache__/
 *.pyc
 .DS_Store
+.env
 config.json
+
+# Keys and data created by the MDM tutorial
+mdm/nanomdm-docker/data/
 *.mobileconfig
+*.crt
+*.csr
+*.key
 *.p12
 *.pem
-*.key
-.env
+*.srl

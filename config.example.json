@@ -16,8 +16,6 @@
     "ntfy_url": "",
     "worktree_roots": [],
     "checkout_roots": [],
-    "unquarantine_casks": "off",
-    "docker_builder_prune": false,
     "trim_all_user_logs": false,
     "skip_cleaners": []
   },

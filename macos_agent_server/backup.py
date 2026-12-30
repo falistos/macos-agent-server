@@ -1,4 +1,4 @@
-"""Baseline settings backup and scoped restore for reversible uninstalls."""
+"""Per-module backup of pre-existing settings, and their restore on uninstall."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import validate_label_prefix
-from .system import BLOAT_AGENTS, GIT_SETTINGS, PMSET_SETTINGS, UI_DEFAULTS, cmd_out, run_cmd
+from .system import GIT_SETTINGS, PMSET_SETTINGS, SOFTWARE_UPDATE_KEYS, SOFTWARE_UPDATE_PLIST, UI_DEFAULTS, cmd_out, run_cmd
+
+PMSET_PROFILES = {"Battery Power:": "-b", "AC Power:": "-c", "UPS Power:": "-u"}
 
 
 def backup_path(cfg: dict[str, Any]) -> Path:
@@ -16,194 +18,160 @@ def backup_path(cfg: dict[str, Any]) -> Path:
 
 
 def parse_pmset_custom(text: str) -> dict[str, dict[str, str]]:
-    """Parse `pmset -g custom` into {'battery': {...}, 'ac': {...}} preserving per-power-source values."""
+    """Parse `pmset -g custom` into `{pmset flag: {key: value}}`, one entry per power source."""
     profiles: dict[str, dict[str, str]] = {}
     current: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("Battery Power:"):
-            current = "battery"
-            profiles.setdefault(current, {})
-        elif stripped.startswith("AC Power:"):
-            current = "ac"
-            profiles.setdefault(current, {})
-        elif current:
-            parts = stripped.split()
-            if len(parts) >= 2 and parts[0] in PMSET_SETTINGS:
-                profiles[current][parts[0]] = parts[1]
+        if stripped in PMSET_PROFILES:
+            current = PMSET_PROFILES[stripped]
+            profiles[current] = {}
+            continue
+        parts = stripped.split()
+        if current and len(parts) >= 2 and parts[0] in PMSET_SETTINGS:
+            profiles[current][parts[0]] = parts[1]
     return profiles
 
 
-def save_baseline_backup(cfg: dict[str, Any], selected: list[str] | None = None, *, dry_run: bool) -> None:
-    """Capture pre-existing pmset (per profile), UI defaults, SoftwareUpdate, and git values before modifying."""
-    dest = backup_path(cfg)
+def _read_default(domain: str, key: str, *, current_host: bool = False) -> str | None:
+    """Return the current value, None when the key is unset, and raise when it cannot be read."""
+    rc, out = cmd_out(["/usr/bin/defaults", *(["-currentHost"] if current_host else []), "read", domain, key])
+    if rc == 0:
+        return out
+    if "does not exist" in out.lower() or "could not find" in out.lower() or "not found" in out.lower():
+        return None
+    raise RuntimeError(f"Cannot back up {domain} {key}: {out}")
+
+
+def _capture_power() -> dict[str, Any]:
+    rc, out = cmd_out(["/usr/bin/pmset", "-g", "custom"])
+    profiles = parse_pmset_custom(out) if rc == 0 else {}
+    if not profiles:
+        raise RuntimeError(f"Cannot back up pmset settings: {out}")
+    freeze = run_cmd(["/usr/sbin/systemsetup", "-getrestartfreeze"], sudo=True)
+    return {
+        "pmset": profiles,
+        "restart_on_freeze": freeze.stdout.strip().lower().endswith(": on") if freeze.returncode == 0 else None,
+        "software_update": {k: _read_default(SOFTWARE_UPDATE_PLIST, k) for k in SOFTWARE_UPDATE_KEYS},
+    }
+
+
+def _capture_spotlight() -> dict[str, Any]:
+    rc, out = cmd_out(["/usr/bin/mdutil", "-s", "/System/Volumes/Data"])
+    return {"indexing": rc == 0 and "Indexing enabled" in out}
+
+
+def _capture_ui() -> list[dict[str, Any]]:
+    return [
+        {"domain": domain, "key": key, "type": typ, "current_host": host, "value": _read_default(domain, key, current_host=host)}
+        for domain, key, typ, _, host in UI_DEFAULTS
+    ]
+
+
+def _capture_git() -> dict[str, str | None]:
+    values: dict[str, str | None] = {}
+    for key in GIT_SETTINGS:
+        rc, out = cmd_out(["git", "config", "--global", "--get", key])
+        if rc not in (0, 1):
+            raise RuntimeError(f"Cannot back up git {key}: {out}")
+        values[key] = out if rc == 0 else None
+    return values
+
+
+CAPTURE = {"power": _capture_power, "spotlight": _capture_spotlight, "ui": _capture_ui, "git": _capture_git}
+
+
+def load_backup(path: Path) -> dict[str, Any]:
+    """Return the saved modules, `{}` when there is no backup, and raise when it is unreadable."""
+    if not path.exists():
+        return {}
+    try:
+        modules = json.loads(path.read_text(encoding="utf-8"))["modules"]
+        if not isinstance(modules, dict):
+            raise TypeError("'modules' is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise RuntimeError(f"Backup {path} is unreadable ({e}). Repair it or move it away, then retry.") from e
+    return modules
+
+
+def save_backup(cfg: dict[str, Any], selected: list[str], *, dry_run: bool) -> None:
+    """Capture each selected module once, right before it is first applied."""
     if dry_run:
         return
-    if dest.exists():
-        # Preserve original baseline values, only append newly applied module names.
-        if selected:
-            try:
-                existing = json.loads(dest.read_text(encoding="utf-8"))
-                merged = sorted(set(existing.get("applied_modules", [])) | set(selected))
-                existing["applied_modules"] = merged
-                dest.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-            except (OSError, ValueError):
-                pass
+    dest = backup_path(cfg)
+    modules = load_backup(dest)
+    missing = [m for m in selected if m in CAPTURE and m not in modules]
+    if not missing:
         return
-
-    pm_profiles: dict[str, dict[str, str]] = {}
-    rc, pm_out = cmd_out(["/usr/bin/pmset", "-g", "custom"])
-    if rc == 0:
-        pm_profiles = parse_pmset_custom(pm_out)
-
-    ui_vals: list[dict[str, Any]] = []
-    for domain, key, typ, _, cur_host in UI_DEFAULTS:
-        cmd = ["/usr/bin/defaults"] + (["-currentHost"] if cur_host else []) + ["read", domain, key]
-        r_rc, r_out = cmd_out(cmd)
-        ui_vals.append({
-            "domain": domain,
-            "key": key,
-            "type": typ,
-            "current_host": cur_host,
-            "existed": r_rc == 0,
-            "value": r_out.strip() if r_rc == 0 else None,
-        })
-
-    git_vals: dict[str, str | None] = {}
-    for k in GIT_SETTINGS:
-        g_rc, g_out = cmd_out(["git", "config", "--global", "--get", k])
-        git_vals[k] = g_out.strip() if g_rc == 0 else None
-
-    sw_vals: dict[str, str | None] = {}
-    for k in ("AutomaticDownload", "AutomaticallyInstallMacOSUpdates", "CriticalUpdateInstall", "ConfigDataInstall"):
-        s_rc, s_out = cmd_out(["/usr/bin/defaults", "read", "/Library/Preferences/com.apple.SoftwareUpdate", k])
-        sw_vals[k] = s_out.strip() if s_rc == 0 else None
-
+    for name in missing:
+        modules[name] = CAPTURE[name]()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(
-        json.dumps(
-            {
-                "applied_modules": sorted(set(selected or [])),
-                "pmset_profiles": pm_profiles,
-                "ui": ui_vals,
-                "git": git_vals,
-                "softwareupdate": sw_vals,
-            },
-            indent=2,
-        ) + "\n",
-        encoding="utf-8",
-    )
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"modules": modules}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, dest)
 
 
-def restore_baseline_backup(
-    cfg: dict[str, Any],
-    *,
-    dry_run: bool,
-    run_cmd_fn: Any = None,
-    out_fn: Any = None,
-    backup_path_fn: Any = None,
-) -> list[str]:
-    """Restore previously saved baseline values strictly scoped to applied modules. Returns error list."""
-    runner = run_cmd_fn or run_cmd
-    reader = out_fn or cmd_out
-    bpath = (backup_path_fn or backup_path)(cfg)
-    uid = os.getuid()
+def _as_bool(value: str) -> str:
+    return "true" if value.strip().lower() in ("1", "true", "yes") else "false"
+
+
+def _restore_default(domain: str, key: str, typ: str, value: str | None, *, current_host: bool, sudo: bool) -> tuple[list[str], bool]:
+    base = ["/usr/bin/defaults", *(["-currentHost"] if current_host else [])]
+    if value is None:
+        return base + ["delete", domain, key], sudo
+    return base + ["write", domain, key, f"-{typ}", _as_bool(value) if typ == "bool" else value], sudo
+
+
+def restore_commands(modules: dict[str, Any]) -> list[tuple[list[str], bool]]:
+    """Turn a backup into `(command, needs_sudo)` pairs."""
+    commands: list[tuple[list[str], bool]] = []
+    if "power" in modules:
+        power = modules["power"]
+        for flag, values in power["pmset"].items():
+            if values:
+                commands.append((["/usr/bin/pmset", flag, *(x for kv in values.items() for x in kv)], True))
+        if power["restart_on_freeze"] is not None:
+            state = "on" if power["restart_on_freeze"] else "off"
+            commands.append((["/usr/sbin/systemsetup", "-setrestartfreeze", state], True))
+        for key, value in power["software_update"].items():
+            commands.append(_restore_default(SOFTWARE_UPDATE_PLIST, key, "bool", value, current_host=False, sudo=True))
+    if modules.get("spotlight", {}).get("indexing"):
+        commands.append((["/usr/bin/mdutil", "-a", "-i", "on"], True))
+    for item in modules.get("ui", []):
+        commands.append(
+            _restore_default(
+                item["domain"], item["key"], item["type"], item["value"], current_host=item["current_host"], sudo=False
+            )
+        )
+    for key, value in modules.get("git", {}).items():
+        action = ["--unset", key] if value is None else [key, value]
+        commands.append((["git", "config", "--global", *action], False))
+    return commands
+
+
+def _already_absent(cmd: list[str], returncode: int, output: str) -> bool:
+    """Deleting a key that is already unset is a success, not a failure."""
+    if cmd[0] == "git":
+        return "--unset" in cmd and returncode == 5
+    return "delete" in cmd and ("does not exist" in output.lower() or "not found" in output.lower())
+
+
+def restore_backup(cfg: dict[str, Any], *, dry_run: bool) -> list[str]:
+    """Restore every saved module. Keeps the backup and returns the errors when any command fails."""
+    path = backup_path(cfg)
+    try:
+        modules = load_backup(path)
+    except RuntimeError as e:
+        return [str(e)]
+    if not modules:
+        print(f"  No backup found at {path}; nothing to restore.")
+        return []
     errors: list[str] = []
-
-    def checked_cmd(args: list[str], *, sudo: bool = False, label: str = "") -> None:
-        res = runner(args, sudo=sudo, dry_run=dry_run)
-        if not dry_run and res.returncode != 0:
-            desc = label or " ".join(args)
-            errors.append(f"failed ({desc}): {(res.stderr or res.stdout).strip()}")
-
-    data: dict[str, Any] = {}
-    if bpath.is_file():
-        try:
-            data = json.loads(bpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            errors.append(f"failed to read backup {bpath}: {e}")
-    elif not dry_run:
-        print(f"  No baseline backup found at {bpath}; skipping settings restore.")
-
-    if not data:
-        return errors
-
-    applied_mods = data.get("applied_modules")
-
-    def _was_applied(mod: str) -> bool:
-        return applied_mods is None or mod in applied_mods
-
-    if isinstance(applied_mods, list) and "bloat" in applied_mods:
-        for agent in BLOAT_AGENTS:
-            checked_cmd(["/bin/launchctl", "enable", f"gui/{uid}/{agent}"], label=f"enable {agent}")
-
-    if _was_applied("power"):
-        # Per-profile pmset restore (-b / -c), with fallback to legacy flat `pmset` dict
-        pm_profiles = data.get("pmset_profiles")
-        if isinstance(pm_profiles, dict) and pm_profiles:
-            for prof_key, flag in (("battery", "-b"), ("ac", "-c")):
-                vals = pm_profiles.get(prof_key)
-                if vals:
-                    pm_args = ["/usr/bin/pmset", flag]
-                    for k, v in vals.items():
-                        pm_args += [k, str(v)]
-                    checked_cmd(pm_args, sudo=True, label=f"pmset {flag}")
-        elif data.get("pmset"):
-            pm_args = ["/usr/bin/pmset", "-a"]
-            for k, v in data["pmset"].items():
-                pm_args += [k, str(v)]
-            checked_cmd(pm_args, sudo=True, label="pmset -a")
-
-        for k, v in data.get("softwareupdate", {}).items():
-            sw_p = "/Library/Preferences/com.apple.SoftwareUpdate"
-            if v is not None:
-                bool_val = "true" if str(v).strip().lower() in ("1", "true", "yes") else "false"
-                checked_cmd(
-                    ["/usr/bin/defaults", "write", sw_p, k, "-bool", bool_val],
-                    sudo=True,
-                    label=f"SoftwareUpdate.{k}",
-                )
-            else:
-                res = runner(["/usr/bin/defaults", "delete", sw_p, k], sudo=True, dry_run=dry_run)
-                if not dry_run and res.returncode != 0:
-                    rc_still, out_still = reader(["/usr/bin/defaults", "read", sw_p, k])
-                    if rc_still == 0 or "does not exist" not in out_still.lower():
-                        errors.append(f"failed to delete SoftwareUpdate.{k}: {(res.stderr or res.stdout).strip()}")
-
-    if _was_applied("ui"):
-        for item in data.get("ui", []):
-            base = ["/usr/bin/defaults"] + (["-currentHost"] if item.get("current_host") else [])
-            if item.get("existed") and item.get("value") is not None:
-                val_str = str(item["value"])
-                if item.get("type") == "bool":
-                    val_str = "true" if val_str.strip().lower() in ("1", "true", "yes") else "false"
-                checked_cmd(
-                    base + ["write", item["domain"], item["key"], f"-{item['type']}", val_str],
-                    label=f"restore {item['domain']}.{item['key']}",
-                )
-            else:
-                res = runner(base + ["delete", item["domain"], item["key"]], dry_run=dry_run)
-                if not dry_run and res.returncode != 0:
-                    rc_still, out_still = reader(base + ["read", item["domain"], item["key"]])
-                    if rc_still == 0 or "does not exist" not in out_still.lower():
-                        errors.append(
-                            f"failed to delete {item['domain']}.{item['key']}: {(res.stderr or res.stdout).strip()}"
-                        )
-
-    if _was_applied("git"):
-        for k, v in data.get("git", {}).items():
-            if v is not None:
-                checked_cmd(["git", "config", "--global", k, str(v)], label=f"git {k}")
-            else:
-                res = runner(["git", "config", "--global", "--unset", k], dry_run=dry_run)
-                # git config --unset exits 5 when the key was already absent; any other error is real.
-                if not dry_run and res.returncode not in (0, 5):
-                    errors.append(f"failed to unset git {k}: {(res.stderr or res.stdout).strip()}")
-
+    for cmd, sudo in restore_commands(modules):
+        res = run_cmd(cmd, sudo=sudo, dry_run=dry_run)
+        output = (res.stderr or res.stdout).strip()
+        if res.returncode != 0 and not _already_absent(cmd, res.returncode, output):
+            errors.append(f"failed ({' '.join(cmd)}): {output}")
     if not dry_run and not errors:
-        try:
-            bpath.unlink(missing_ok=True)
-        except OSError as e:
-            errors.append(f"failed to clean up backup {bpath}: {e}")
-
+        path.unlink()
     return errors

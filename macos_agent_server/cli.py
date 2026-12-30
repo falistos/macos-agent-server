@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import VERSION
+from .backup import save_backup
 from .bootstrap import (
     bootstrap_auto_login,
     bootstrap_disable_filevault,
@@ -19,6 +20,7 @@ from .bootstrap import (
     bootstrap_screen_sharing,
     bootstrap_zshenv_homebrew,
 )
+from .checks import CHECK_HANDLERS
 from .config import load_config
 from .inspect import inspect_host
 from .mdm import (
@@ -29,13 +31,12 @@ from .mdm import (
 )
 from .modules import (
     APPLY_HANDLERS,
-    CHECK_HANDLERS,
     MODULE_MAP,
     MODULES,
+    PF_ROLLBACK_SECONDS,
     SCRIPTS_DIR,
     apply_pf,
     preflight_apply,
-    save_baseline_backup,
     select_modules,
     uninstall_all,
 )
@@ -86,11 +87,11 @@ def _run_cli(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--config", help="Path to JSON config file (overrides defaults)")
     p_apply.add_argument("--only", help="Comma-separated list of modules to run")
     p_apply.add_argument("--skip", help="Comma-separated list of modules to skip")
-    p_apply.add_argument("--include-maintenance", action="store_true", help="Also enable opt-in bloat, fseventsd, tidy, reaper")
+    p_apply.add_argument("--include-maintenance", action="store_true", help="Also enable opt-in fseventsd, tidy, reaper")
     p_apply.add_argument("--include-pf", action="store_true", help="Also apply opt-in LAN PF firewall anchor")
     p_apply.add_argument("--include-ssh", action="store_true", help="Also apply opt-in key-only SSH hardening drop-in")
     p_apply.add_argument("--include-tmux", action="store_true", help="Also install opt-in launchd-managed persistent tmux server")
-    p_apply.add_argument("--pf-rollback-seconds", type=int, default=0, help="Auto-flush PF anchor after N seconds unless cancelled")
+    p_apply.add_argument("--pf-rollback-seconds", type=int, default=PF_ROLLBACK_SECONDS, help="Remove the PF rules after N seconds unless confirmed (default: %(default)s; 0 skips the confirmation)")
     p_apply.add_argument("--dry-run", action="store_true", help="Print actions without modifying the system")
 
     p_check = sub.add_parser("check", help="Read-only drift audit against configured targets")
@@ -115,8 +116,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
     p_un = sub.add_parser("uninstall", help="Unload and remove installed daemons, agents, PF/SSH configs, and scripts")
     p_un.add_argument("--config", help="Path to JSON config file")
     p_un.add_argument("--dry-run", action="store_true", help="Print actions without removing files")
-    p_un.add_argument("--restore", action="store_true", help="Restore pre-apply pmset/defaults/git/SoftwareUpdate backup and re-enable Apple agents")
-    p_un.add_argument("--re-enable-spotlight", action="store_true", help="Also re-enable Spotlight indexing")
+    p_un.add_argument("--restore", action="store_true", help="Also restore the settings saved before the first apply (power, Spotlight, UI, git)")
 
     args = parser.parse_args(argv)
 
@@ -244,13 +244,13 @@ def _run_cli(argv: list[str] | None = None) -> int:
             env = dict(os.environ)
             if t == "tidy":
                 env.update(tidy_env(cfg))
-                if args.level in ("pressure", "critical"):
-                    env["AGENT_TIDY_FORCE_LEVEL"] = args.level
+                extra = [] if args.level == "routine" else ["--level", args.level]
                 script = SCRIPTS_DIR / "agent-tidy.py"
             else:
                 env.update(reaper_env(cfg))
+                extra = []
                 script = SCRIPTS_DIR / "agent-reaper.py"
-            res = subprocess.run([sys.executable, str(script), "-n"], env=env, text=True)
+            res = subprocess.run([sys.executable, str(script), "--dry-run", *extra], env=env, text=True)
             if res.returncode != 0:
                 return res.returncode
         return 0
@@ -267,10 +267,10 @@ def _run_cli(argv: list[str] | None = None) -> int:
         if not args.dry_run and sys.platform != "darwin":
             raise RuntimeError("apply without --dry-run must run on macOS.")
         preflight_apply(selected, dry_run=args.dry_run)
-        save_baseline_backup(cfg, selected, dry_run=args.dry_run)
         for name in selected:
             meta = MODULE_MAP[name]
             print(f"==> [{name}] {meta.summary}")
+            save_backup(cfg, [name], dry_run=args.dry_run)
             if name == "pf":
                 apply_pf(cfg, args.dry_run, rollback_seconds=args.pf_rollback_seconds)
             else:
@@ -341,12 +341,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "uninstall":
-        errors = uninstall_all(
-            cfg,
-            dry_run=args.dry_run,
-            re_enable_spotlight=args.re_enable_spotlight,
-            restore_backup=args.restore,
-        )
+        errors = uninstall_all(cfg, dry_run=args.dry_run, restore=args.restore)
         if errors:
             for err in errors:
                 print(f"ERROR: {err}", file=sys.stderr)
