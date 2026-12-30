@@ -388,6 +388,8 @@ def children_last_activity(
     latest: float | None = None
     for child in descendants(pid, procs):
         _, tty, command, cpu_sec, lstart = procs[child]
+        if command == "<defunct>":  # Already exited; its parent has not collected it yet.
+            continue
         is_shell = exe(command) in SHELLS and "shell-snapshots" not in command
         if not is_shell and not is_helper(command, start_time(lstart), session_start):
             return now

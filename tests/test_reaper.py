@@ -159,6 +159,11 @@ class TestAgentReaper(unittest.TestCase):
             expected = 90000.0 if running_tool else 5.0
             self.assertEqual(reaper.children_last_activity(10, procs, 90000.0, state), expected, command)
 
+    def test_an_exited_child_is_not_a_running_tool(self):
+        start = "Sat Dec 26 10:00:00 2026"
+        procs = {10: (1, "??", "codex", 1.0, start), 11: (10, "??", "<defunct>", 0.0, "Sat Dec 26 12:00:00 2026")}
+        self.assertIsNone(reaper.children_last_activity(10, procs, 90000.0, {}))
+
     def _run_main(self, procs, state, *, now, native=None):
         """Run main() on a fake process table; return the pids it stopped and the saved state."""
         with mock.patch.object(reaper, "processes", return_value=procs), mock.patch.object(
