@@ -131,6 +131,23 @@ class TestAgentReaper(unittest.TestCase):
         procs[11] = (10, "??", "node /x/some-mcp/index.js", 9.0, "Sat Dec 26 10:00:05 2026")
         self.assertEqual(reaper.children_last_activity(10, procs, 95000.0, state), 95000.0)
 
+    def test_only_known_helpers_are_not_running_tools(self):
+        early, late = "Sat Dec 26 10:00:30 2026", "Sat Dec 26 10:02:00 2026"
+        for command, started, running_tool in (
+            ("gh run watch 1234", early, True),
+            ("node /x/agent.js run --task fix the mcp server", early, True),
+            ("npm exec @playwright/mcp@latest", early, False),
+            ("node /x/@modelcontextprotocol/server-git/index.js", early, False),
+            ("/x/codex-code-mode-host", late, False),
+            ("/x/git -c core.fsmonitor= fsmonitor--daemon run", late, False),
+            ("/x/git clone https://example.invalid/repo.git", early, True),
+            ("npm exec @playwright/mcp@latest", late, True),
+        ):
+            procs = {10: (1, "??", "codex", 1.0, "Sat Dec 26 10:00:00 2026"), 11: (10, "??", command, 1.0, started)}
+            state = {f"11:{started}": {"cpu": 1.0, "last_active": 5.0}}
+            expected = 90000.0 if running_tool else 5.0
+            self.assertEqual(reaper.children_last_activity(10, procs, 90000.0, state), expected, command)
+
     def _run_main(self, procs, state, *, now, native=None):
         """Run main() on a fake process table; return the pids it stopped and the saved state."""
         with mock.patch.object(reaper, "processes", return_value=procs), mock.patch.object(
@@ -164,6 +181,24 @@ class TestAgentReaper(unittest.TestCase):
         start = "Sat Dec 26 10:00:00 2026"
         state = {f"10:{start}": {"cpu": 1.0, "last_active": 0.0}}
         stopped, _ = self._run_main({10: (1, "??", "codex", 1.0, start)}, state, now=90000.0, native=reaper.ProbeError("x"))
+        self.assertEqual(stopped, [])
+
+    def test_unreadable_terminal_or_session_log_keeps_the_session(self):
+        denied = PermissionError("denied")
+        with mock.patch.object(reaper.Path, "stat", side_effect=denied), self.assertRaises(reaper.ProbeError):
+            reaper.tty_last_activity("ttys001")
+        with mock.patch.object(reaper, "lsof_names", return_value=["/x/rollout-1.jsonl"]), mock.patch.object(
+            reaper.os, "stat", side_effect=denied
+        ), self.assertRaises(reaper.ProbeError):
+            reaper.native_session_activity(1, "codex")
+        with mock.patch.object(reaper, "lsof_names", return_value=["/x"]), mock.patch.object(
+            reaper.os, "listdir", side_effect=denied
+        ), self.assertRaises(reaper.ProbeError):
+            reaper.native_session_activity(1, "claude")
+        start = "Sat Dec 26 10:00:00 2026"
+        state = {f"10:{start}": {"cpu": 1.0, "last_active": 0.0}}
+        with mock.patch.object(reaper, "tty_last_activity", side_effect=reaper.ProbeError("tty")):
+            stopped, _ = self._run_main({10: (1, "ttys001", "codex", 1.0, start)}, state, now=90000.0)
         self.assertEqual(stopped, [])
 
     def test_unknown_arguments_are_rejected(self):

@@ -251,14 +251,20 @@ def contains_git_repo(path: Path | str) -> bool:
     return False
 
 
-def _contains_sensitive_env(repo_root: Path | str) -> bool:
-    for cur, dirs, files in os.walk(repo_root, followlinks=False):
+def _is_sensitive_env(name: str) -> bool:
+    return name in (".env", ".envrc") or (
+        name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template")
+    )
+
+
+def _contains_sensitive_env(top: Path | str) -> bool:
+    """Look for `.env*` files, except in `node_modules`, where published packages ship their own."""
+    if os.path.basename(top) == "node_modules":
+        return False
+    for _, dirs, files in os.walk(top, followlinks=False):
         dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
-        for f in files:
-            if f in (".env", ".envrc") or (
-                f.startswith(".env.") and f not in (".env.example", ".env.sample", ".env.template")
-            ):
-                return True
+        if any(_is_sensitive_env(f) for f in files):
+            return True
     return False
 
 
@@ -330,6 +336,7 @@ def holds_work(entry: Path | str) -> bool:
     - Unpushed commits on ANY branch/ref relative to network remotes only (ignoring local disk remotes)
     - Stashed changes (`git stash list`)
     - Uncommitted, untracked, or skip-worktree files (ignoring user's `status.showUntrackedFiles=no`)
+    - Linked worktrees, whose index and stashes live in this repository
     - Nested git repositories inside ignored or build folders
     - Sensitive `.env*` files (including inside `target/` or `build/`)
     - Any other git-ignored file outside known build/cache directories
@@ -368,6 +375,9 @@ def holds_work(entry: Path | str) -> bool:
             # Never descend into `.git` itself, but DO keep descending into subdirectories
             # so nested git repos inside ignored folders are still detected.
             if ".git" in dirs:
+                rc_wt, wt_out = git(cur, "worktree", "list", "--porcelain")
+                if rc_wt != 0 or sum(line.startswith("worktree ") for line in wt_out.splitlines()) != 1:
+                    return True
                 dirs.remove(".git")
     return False
 
@@ -375,6 +385,10 @@ def holds_work(entry: Path | str) -> bool:
 def is_safely_deletable_build_dir(repo_root: Path, target_dir: Path) -> bool:
     """Require untracked + gitignored + no nested git repo + no mount points + no `.env*` before deleting."""
     if contains_mount(target_dir) or contains_git_repo(target_dir) or _contains_sensitive_env(target_dir):
+        return False
+    # An ignored folder can hold another repository, whose tracked files `repo_root` knows nothing about.
+    rc_top, owner = git(target_dir.parent, "rev-parse", "--show-toplevel")
+    if rc_top != 0 or os.path.realpath(owner) != os.path.realpath(repo_root):
         return False
     rc_ls, tracked = git(repo_root, "ls-files", "--", str(target_dir))
     if rc_ls != 0 or tracked.strip():
@@ -502,7 +516,9 @@ def tidy_tmp(busy: list[str], ages: Ages) -> None:
                 continue
             if newest > now - ages.tmp:
                 continue
-            if e.is_dir(follow_symlinks=False) and (_contains_sensitive_env(e.path) or holds_work(e.path)):
+            if _is_sensitive_env(e.name) or (
+                e.is_dir(follow_symlinks=False) and (_contains_sensitive_env(e.path) or holds_work(e.path))
+            ):
                 log(f"kept tmp {e.path}: contains .env files or local git work")
                 continue
             remove(e.path, "tmp")

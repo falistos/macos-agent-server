@@ -48,7 +48,7 @@ jobs:
           ./macos-agent-server uninstall --dry-run --restore --config "$cfg"
           rm -f "$cfg"
 
-      - name: Validate generated MDM profiles 
+      - name: Validate generated MDM profiles
         run: |
           out=$(mktemp -d)
           ./macos-agent-server mdm-profiles --out-dir "$out" --config config.example.json

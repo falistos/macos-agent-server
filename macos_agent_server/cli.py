@@ -138,7 +138,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
         ssh_str = "on" if ra.get("ssh_enabled") else ("off" if ra.get("ssh_enabled") is False else "unknown")
         vnc_str = "on" if ra.get("screen_sharing_enabled") else ("off" if ra.get("screen_sharing_enabled") is False else "unknown")
         ts = det["tailscale"]
-        ts_meta = f"daemon={ts.get('boot_daemon') or 'none'}, key_expiry={ts['key_expiry'] or 'off'}"
+        ts_expiry = ts["key_expiry"] or ("off" if ts["key_expiry_known"] else "unknown")
+        ts_meta = f"daemon={ts.get('boot_daemon') or 'none'}, key_expiry={ts_expiry}"
         sl = boot.get("screen_lock_on")
         sl_str = "on" if sl is True else ("off" if sl is False else "unknown")
         pn = det.get("primary_network") or {}

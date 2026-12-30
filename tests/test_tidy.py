@@ -220,6 +220,26 @@ class TestAgentTidy(unittest.TestCase):
             tidy._prune_with("pip3", "cache", "purge")
             run.assert_not_called()
 
+    def test_build_dir_of_a_repo_nested_in_an_ignored_folder_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, vendor = Path(tmp) / "proj", Path(tmp) / "proj/vendor"
+            (vendor / "build").mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            (repo / ".gitignore").write_text("vendor/\n", encoding="utf-8")
+            self.assertTrue(tidy.is_safely_deletable_build_dir(repo, vendor / "build"))
+            _git(vendor, "init", "-b", "main")
+            (vendor / "build/release.sh").write_text("x", encoding="utf-8")
+            _git(vendor, "add", "build/release.sh")
+            self.assertFalse(tidy.is_safely_deletable_build_dir(repo, vendor / "build"))
+
+    def test_env_files_shipped_in_node_modules_do_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "node_modules/pkg"
+            package.mkdir(parents=True)
+            (package / ".env").write_text("x", encoding="utf-8")
+            self.assertFalse(tidy._contains_sensitive_env(tmp))
+            self.assertFalse(tidy._contains_sensitive_env(Path(tmp) / "node_modules"))
+
     def test_tidy_tmp_keeps_env_files_and_git_ignored_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
@@ -239,15 +259,22 @@ class TestAgentTidy(unittest.TestCase):
                 (clone / regenerable).mkdir(parents=True)
                 (clone / regenerable / "x").write_text("x", encoding="utf-8")
             self.assertFalse(tidy.holds_work(clone))
+            _git(clone, "worktree", "add", "--detach", str(root / "linked"))
+            self.assertTrue(tidy.holds_work(clone))
+            _git(clone, "worktree", "remove", str(root / "linked"))
+            self.assertFalse(tidy.holds_work(clone))
             (clone / "scratch.db").write_text("rows", encoding="utf-8")
             self.assertTrue(tidy.holds_work(clone))
 
+            for name in (".env.local", ".env.example"):
+                (root / name).write_text("x", encoding="utf-8")
+            ages = tidy.Ages(worktree=0, build=0, tmp=-60)
             real_realpath = os.path.realpath
             with mock.patch.object(tidy, "run", side_effect=lambda args, **kw: (1, "") if args[0] in ("getconf", "find") else REAL_RUN(args, **kw)), mock.patch.object(
                 tidy.os.path, "realpath", side_effect=lambda p: str(root) if str(p) == "/tmp" else real_realpath(p)
             ), mock.patch.object(tidy, "newest_ctime", return_value=0.0):
-                tidy.tidy_tmp([], tidy.ROUTINE)
-            self.assertEqual(sorted(p.name for p in root.iterdir()), ["clone", "secrets"])
+                tidy.tidy_tmp([], ages)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), [".env.local", "clone", "secrets"])
 
     def test_lsof_failure_returns_none(self):
         with mock.patch.object(tidy, "run", return_value=(1, "")):

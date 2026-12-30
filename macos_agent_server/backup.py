@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import validate_label_prefix
-from .system import GIT_SETTINGS, PMSET_SETTINGS, SOFTWARE_UPDATE_KEYS, SOFTWARE_UPDATE_PLIST, UI_DEFAULTS, cmd_out, run_cmd
+from .system import GIT_SETTINGS, PMSET_SETTINGS, SOFTWARE_UPDATE_KEYS, SOFTWARE_UPDATE_PLIST, UI_DEFAULTS, cmd_out, has_battery, run_cmd
 
 PMSET_PROFILES = {"Battery Power:": "-b", "AC Power:": "-c", "UPS Power:": "-u"}
 
@@ -48,6 +48,8 @@ def _capture_power() -> dict[str, Any]:
     profiles = parse_pmset_custom(out) if rc == 0 else {}
     if not profiles:
         raise RuntimeError(f"Cannot back up pmset settings: {out}")
+    if has_battery():  # The power module only changes the AC profile of a laptop.
+        profiles = {"-c": profiles.get("-c", {})}
     freeze = run_cmd(["/usr/sbin/systemsetup", "-getrestartfreeze"], sudo=True)
     return {
         "pmset": profiles,
@@ -56,9 +58,25 @@ def _capture_power() -> dict[str, Any]:
     }
 
 
-def _capture_spotlight() -> dict[str, Any]:
-    rc, out = cmd_out(["/usr/bin/mdutil", "-s", "/System/Volumes/Data"])
-    return {"indexing": rc == 0 and "Indexing enabled" in out}
+def parse_mdutil_status(text: str) -> dict[str, bool]:
+    """Parse `mdutil -a -s` into `{volume: indexing enabled}`, without volumes whose state is unknown."""
+    volumes: dict[str, bool] = {}
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("/") and line.rstrip().endswith(":"):
+            current = line.rstrip()[:-1]
+        elif current and line.strip().startswith("Indexing"):
+            volumes[current] = line.strip().startswith("Indexing enabled")
+    return volumes
+
+
+def _capture_spotlight() -> list[str]:
+    """Return the indexed volumes, so a restore leaves out the ones you had excluded."""
+    rc, out = cmd_out(["/usr/bin/mdutil", "-a", "-s"])
+    volumes = parse_mdutil_status(out) if rc == 0 else {}
+    if "/System/Volumes/Data" not in volumes:
+        raise RuntimeError(f"Cannot back up the Spotlight state: {out}")
+    return [volume for volume, enabled in volumes.items() if enabled]
 
 
 def _capture_ui() -> list[dict[str, Any]]:
@@ -72,7 +90,7 @@ def _capture_git() -> dict[str, str | None]:
     values: dict[str, str | None] = {}
     for key in GIT_SETTINGS:
         rc, out = cmd_out(["git", "config", "--global", "--get", key])
-        if rc not in (0, 1):
+        if rc != 0 and (rc != 1 or out):  # An unset key exits 1 without a message.
             raise RuntimeError(f"Cannot back up git {key}: {out}")
         values[key] = out if rc == 0 else None
     return values
@@ -135,8 +153,8 @@ def restore_commands(modules: dict[str, Any]) -> list[tuple[list[str], bool]]:
             commands.append((["/usr/sbin/systemsetup", "-setrestartfreeze", state], True))
         for key, value in power["software_update"].items():
             commands.append(_restore_default(SOFTWARE_UPDATE_PLIST, key, "bool", value, current_host=False, sudo=True))
-    if modules.get("spotlight", {}).get("indexing"):
-        commands.append((["/usr/bin/mdutil", "-a", "-i", "on"], True))
+    for volume in modules.get("spotlight", []):
+        commands.append((["/usr/bin/mdutil", "-i", "on", volume], True))
     for item in modules.get("ui", []):
         commands.append(
             _restore_default(

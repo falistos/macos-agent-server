@@ -137,7 +137,7 @@ def tmux_sessions_active(tmux_bin: str | None = None) -> bool | None:
     """Return whether the default tmux server has sessions, or None when that cannot be determined."""
     bin_path = tmux_bin or shutil.which("tmux", path=f"{os.environ.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin")
     if not bin_path:
-        return False
+        return None  # A server started earlier outlives its binary.
     # Without $TMUX, the probe reaches the default server instead of the one this shell runs in.
     rc, out = cmd_out([bin_path, "-N", "list-sessions"], env={k: v for k, v in os.environ.items() if k != "TMUX"})
     if rc == 0:

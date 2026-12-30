@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -359,30 +360,40 @@ def apply_pf(cfg: dict[str, Any], dry_run: bool, *, rollback_seconds: int = PF_R
         candidate.write(rules)
         candidate.flush()
         as_root("/sbin/pfctl", "-nf", candidate.name)
-    previous, pending = f"{anchor_file}.prev", f"{anchor_file}.pending"
-    as_root("rm", "-f", previous)
-    if anchor_file.exists():
-        as_root("cp", "-p", str(anchor_file), previous)
-    if rollback_seconds > 0:
-        # A detached root process owns the rollback, so losing this terminal or its sudo ticket cannot lock you out.
-        # It acts unless the confirmation removed the `pending` marker.
-        quoted = shlex.quote(pending)
-        watchdog = f"sleep {rollback_seconds + 3}; if [ -e {quoted} ]; then {rollback}; rm -f {quoted}; fi"
-        as_root("touch", pending)
-        as_root("/bin/sh", "-c", f"nohup /bin/sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 &")
+    # `pending` exists while a change waits for its confirmation or rollback. It names that change, so the
+    # watchdog of an earlier one cannot act on it, and a reboot clears it along with the watchdog.
+    previous, pending, token = f"{anchor_file}.prev", f"/var/run/{prefix}-pf.pending", uuid.uuid4().hex
+    claim = run_cmd(["/bin/sh", "-c", f"set -C; echo {token} > {pending}"], sudo=True, dry_run=dry_run)
+    if claim.returncode != 0:
+        raise RuntimeError(
+            f"Another PF change is waiting for its confirmation or rollback ({pending}). Retry in a minute. "
+            f"{claim.stderr.strip()}"
+        )
+    try:
+        as_root("rm", "-f", previous)
+        if anchor_file.exists():
+            as_root("cp", "-p", str(anchor_file), previous)
+        if rollback_seconds > 0:
+            # A detached root process owns the rollback, so losing this terminal or its sudo ticket cannot lock you out.
+            watchdog = (
+                f'sleep {rollback_seconds + 3}; if [ "$(cat {pending})" = {token} ]; then {rollback}; rm -f {pending}; fi'
+            )
+            as_root("/bin/sh", "-c", f"nohup /bin/sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 &")
+    except RuntimeError:
+        run_cmd(["rm", "-f", pending], sudo=True)
+        raise
     try:
         install_file(rules, anchor_file, mode=0o644, sudo=True, dry_run=dry_run)
         install_file(plistlib.dumps(plist), plist_dest, mode=0o644, sudo=True, dry_run=dry_run)
         bootstrap_daemon(plist_dest, plist["Label"], dry_run=dry_run)
     except RuntimeError:
-        run_cmd(["/bin/sh", "-c", f"{rollback}; rm -f {shlex.quote(pending)}"], sudo=True)
+        run_cmd(["/bin/sh", "-c", f"{rollback}; rm -f {pending}"], sudo=True)
         raise
-    if dry_run or rollback_seconds <= 0:
-        return
-    if not _confirm_within(rollback_seconds):
-        raise RuntimeError("Not confirmed in time: the previous PF state comes back within a few seconds.")
+    if not dry_run and rollback_seconds > 0:
+        if not _confirm_within(rollback_seconds):
+            raise RuntimeError("Not confirmed in time: the previous PF state comes back within a few seconds.")
+        print("  PF rules confirmed.")
     as_root("rm", "-f", pending, previous)
-    print("  PF rules confirmed.")
 
 
 def apply_ssh(cfg: dict[str, Any], dry_run: bool) -> None:
@@ -524,11 +535,12 @@ def uninstall_all(cfg: dict[str, Any], *, dry_run: bool, restore: bool = False) 
     anchor_file = Path("/etc/pf.anchors") / f"{prefix}.lan"
     if anchor_file.exists():
         res = run_cmd(["/sbin/pfctl", "-a", pf_anchor_name(prefix), "-F", "all"], sudo=True, dry_run=dry_run)
-        if res.returncode != 0:
+        if res.returncode == 0:
+            remove_file(anchor_file, sudo=True)
+        else:  # Keep the file, so the next uninstall tries the flush again.
             errors.append(f"failed to flush PF rules: {(res.stderr or res.stdout).strip()}")
-    remove_file(anchor_file, sudo=True)
-    for suffix in ("prev", "pending"):
-        remove_file(Path(f"{anchor_file}.{suffix}"), sudo=True)
+    remove_file(Path(f"{anchor_file}.prev"), sudo=True)
+    remove_file(Path(f"/var/run/{prefix}-pf.pending"), sudo=True)
     remove_file(Path("/etc/ssh/sshd_config.d") / f"050-{prefix}.conf", sudo=True)
 
     support_dir = root_support_dir(prefix)

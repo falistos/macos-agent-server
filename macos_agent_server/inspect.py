@@ -659,7 +659,7 @@ def build_readiness_checklist(
             "status": "warn",
             "summary": "/Applications/OrbStack.app has an unapproved com.apple.quarantine flag",
             "security_tradeoff": "Approve only after verifying the downloaded bundle signature (`codesign -dvv /Applications/OrbStack.app`).",
-            "action": "Open OrbStack once in Screen Sharing to approve, or swap in a clean `ditto` copy without quarantine (see docs/SETUP-GUIDE.md).",
+            "action": "Open OrbStack once in Screen Sharing to approve it.",
         })
 
     # 12. MDM enrollment (optional info)

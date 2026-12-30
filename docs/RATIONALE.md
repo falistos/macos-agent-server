@@ -20,7 +20,8 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 10. [`ssh` (Opt-in) — Key-Only SSH Hardening Drop-In](#ssh)
 11. [`tmux` (Opt-in) — LaunchAgent-Owned Persistent tmux Server](#tmux)
 12. [`mdm` — Least-Privilege PPPC, Managed Login Items & Quiet Notifications](#mdm)
-L. [Tested and Left Out](#not-included)
+13. [Host Readiness Diagnostics (`inspect`)](#inspect)
+14. [Tested and Left Out](#not-included)
 
 ---
 
@@ -72,7 +73,7 @@ L. [Tested and Left Out](#not-included)
 
 **Trade-off:** Disables Spotlight indexing on all mounted volumes. Skip with `--skip spotlight` if you rely on Spotlight GUI search.
 
-**Revert:** `./macos-agent-server uninstall --restore`.
+**Revert:** `./macos-agent-server uninstall --restore`. Only the volumes indexed before the module was applied are indexed again.
 
 ---
 
@@ -114,14 +115,16 @@ L. [Tested and Left Out](#not-included)
 **Opt-in module (user, requires `gui/<uid>` session). Always run `./macos-agent-server preview` before enabling.**
 
 ### What it never removes
-1. **Anything `lsof` cannot vouch for:** each step takes a fresh snapshot of open files, and does nothing when `lsof` fails or times out.
-2. **Local work in `/tmp` and `$TMPDIR`:** your other temp entries are pruned after **24 hours** without a change (**3 hours** under disk pressure). A directory is kept, whatever its age, when it holds an `.env*` file or a git repository with:
+1. **Anything `lsof` cannot vouch for:** each step that deletes files itself takes a fresh snapshot of open files, and does nothing when `lsof` fails or times out. Package caches are pruned by their own tool (`uv`, `brew`, `pnpm`…), which handles its own locking.
+2. **Local work in `/tmp` and `$TMPDIR`:** your other temp entries are pruned after **24 hours** without a change (**3 hours** under disk pressure). An `.env*` file is kept, whatever its age, and so is a directory that holds one or a git repository with:
    - no network remote, or commits not pushed to one;
    - stashed, modified, untracked, or hidden (`skip-worktree`) files;
+   - linked worktrees, whose index lives in that repository;
    - git-ignored files outside known build and cache directories, such as a local database;
    - a failing git command.
-3. **Build directories git does not ignore:** a worktree directory is eligible only when it is untracked, git-ignored, idle, closed, and free of nested repositories, mount points, and `.env*` files.
-4. **Docker and Podman data:** containers, volumes, images, and build cache are left alone. Docker limits its own build cache.
+3. **Build directories git does not ignore:** a worktree directory is eligible only when it is untracked, git-ignored, idle, closed, and free of nested repositories, mount points, and `.env*` files. A repository nested in an ignored folder is left alone.
+4. **`.env*` files, with one exception:** those inside `node_modules` do not count, because published packages ship their own.
+5. **Docker and Podman data:** containers, volumes, images, and build cache are left alone. Docker limits its own build cache.
 
 ### Also good to know
 - **Logs** are trimmed in place, so `launchd` keeps writing to them. Only `macos-agent-server-*.log` is trimmed unless you set `trim_all_user_logs`.
@@ -135,8 +138,8 @@ L. [Tested and Left Out](#not-included)
 
 - **Own processes only:** reads `ps -U <uid>`, never signals parent shells or `tmux`, and re-checks the process identity right before stopping it.
 - **Major CLIs supported:** `claude`, `codex`, `gemini`, `opencode`, `aider`, `cursor-agent`, `copilot` (+ `reaper.extra_agents`).
-- **Most recent activity wins:** takes the latest of session log, TTY, CPU, and tool activity. A running tool protects its session, and the idle clock restarts when the tool ends. A local MCP server started with the session protects it only while it uses CPU. Sessions under a supervisor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, T3 Code) are skipped.
-- **Unknown means keep:** when `ps` or `lsof` fails, nothing is stopped.
+- **Most recent activity wins:** takes the latest of session log, TTY, CPU, and tool activity. A running tool protects its session, and the idle clock restarts when the tool ends. Shells, MCP servers started with the session, and the CLI's own helpers (Claude Code's git watcher, Codex's `node_repl` and `codex-code-mode-host`) protect it only while they use CPU. Any other child process counts as a running tool. Sessions under a supervisor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, T3 Code) are skipped.
+- **Unknown means keep:** when `ps` or `lsof` fails, or a terminal or session log cannot be read, the session is kept.
 - **Privacy-safe logs:** logs only PID, agent name, and idle hours (never full command lines).
 - **GUI cleanup is opt-in (empty lists by default):** `ephemeral_gui_apps` and `window_close_apps` default to `[]`. When explicitly configured, GUI cleanup runs only if:
   1. `IOHIDSystem HIDIdleTime >= gui_idle_hours` (fail-safe on `ioreg` error),
@@ -153,7 +156,7 @@ L. [Tested and Left Out](#not-included)
 - Validates syntax via `pfctl -nf` before loading.
 - Refuses to activate if Tailscale is inactive **and** `pf.rescue_lan_ip` is empty.
 - Refuses to run from a LAN session that the rules would cut. Connect through Tailscale or from `pf.rescue_lan_ip`.
-- Asks you to confirm within 60 seconds (`--pf-rollback-seconds`). Otherwise a detached root process puts the previous state back, even if your terminal is gone.
+- Asks you to confirm within 60 seconds (`--pf-rollback-seconds`). Otherwise a detached root process puts the previous state back, even if your terminal is gone. A second change is refused until the first one is confirmed or rolled back.
 
 ---
 
@@ -196,7 +199,7 @@ L. [Tested and Left Out](#not-included)
 - **Tailscale:** checks `tailscale status --json` (`KeyExpiry` so the host doesn't silently expire after 180 days), whether Tailscale runs as a boot-time root daemon (`tailscaled` / Standalone `sysext`) vs user-session app (`user-app`), and a strict RFC 6598 (`100.64.0.0/10` on `utun*`) + running Tailscale daemon fallback.
 - **Primary network interface:** checks `route -n get default` against `networksetup -listallhardwareports` to warn if a 24/7 server is running primarily on Wi-Fi instead of wired Ethernet.
 - **Remote Management (ARD) & Legacy VNC:** warns if `ARDAgent` is active (overrides Screen Sharing ACLs) or `VNCLegacyConnectionsEnabled` (8-char DES password) is enabled.
-- **OrbStack (when installed):** reads `orbctl config get memory_mib`/`cpu` and checks `/Applications/OrbStack.app` for an unapproved `com.apple.quarantine` flag (which can block unattended login-item startup after reboot; fix with a clean `ditto` copy + `xattr -dr com.apple.quarantine` swap).
+- **OrbStack (when installed):** reads `orbctl config get memory_mib`/`cpu` and checks `/Applications/OrbStack.app` for an unapproved `com.apple.quarantine` flag (which can block unattended login-item startup after reboot; open OrbStack once to approve it).
 - **APFS local snapshots:** counts `tmutil listlocalsnapshots /` (read-only; never auto-deleted).
 - **Headless display:** checks `system_profiler SPDisplaysDataType` and warns only if no display is active (modern Apple Silicon Macs often provide a native 1080p virtual display without any HDMI dongle; older macOS/Intel hosts or cold boots may still need a virtual display or dummy plug for GUI automation).
 - **SSH keys, Homebrew in `~/.zshenv`, `gui/<uid>` session, `launchctl limit maxfiles`, `tmux`, and MDM status.**

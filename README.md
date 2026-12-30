@@ -161,7 +161,7 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 <details>
 <summary><strong>Apple hard limits (what no script can bypass)</strong></summary>
 
-- **Built-in agents (Photos analysis, Siri, Apple Intelligence, widgets):** with SIP on, no script can keep them off. macOS restarts them within a minute and clears `launchctl disable` at every boot, so this tool does not pretend to. See [what we tested](docs/RATIONALE.md#not-included).
+- **Built-in agents (Photos analysis, Siri, Apple Intelligence, widgets):** we found no way to keep them off by script with SIP on. On macOS 27.3, most were back within a minute and `launchctl disable` was cleared at boot, so this tool does not pretend to. See [what we tested](docs/RATIONALE.md#not-included).
 - **Screen Recording (`ScreenCapture`) & Input Monitoring (`ListenEvent`):** Apple only permits `Authorization: AllowStandardUserToSetSystemService` in MDM PPPC (`Allowed: true` fails with `NSPOSIXErrorDomain Code=22`). A local user toggles the permission once in System Settings.
 - **FileVault & automatic login:** with FileVault enabled, unattended power-loss reboots pause at the pre-boot unlock screen (macOS 26+ Apple Silicon supports password-based pre-boot SSH unlock). `inspect --readiness` audits both states and `bootstrap` offers explicit interactive TTY flags (`--disable-filevault`, `--auto-login`, `--disable-screen-lock`) without ever touching passwords in code.
 - **Unsupervised Macs** reject `com.apple.applicationaccess` AI restriction payloads (`CPProfileManager 134030`).

@@ -14,7 +14,7 @@ Safety invariants:
   - Keeps the process when a probe (`ps`, `lsof`) fails or times out.
   - Protects MCP / daemon subcommands (`mcp serve`, `mcp-server`, `opencode serve`,
     `remote-control`, `app-server`), IDE/supervisor ancestors, and sessions running a tool.
-    Helpers started with the session (local MCP servers) only protect it while they use CPU.
+    Known helpers (local MCP servers, the CLI's own watchers) only protect it while they use CPU.
   - Never kills tmux servers, never kills arbitrary `/tmp` processes, and never sends
     SIGHUP to parent shells.
   - GUI cleanup is strictly OPT-IN (empty lists by default) and guarded by console HID
@@ -38,7 +38,7 @@ from pathlib import Path
 
 DRY = False  # Set by main() from --dry-run.
 PROBE_TIMEOUT = 20
-HELPER_START_WINDOW = 60  # Seconds after session start in which children count as helpers.
+HELPER_START_WINDOW = 60  # Seconds after session start in which an MCP server is expected to start.
 
 
 def _finite_float_env(name: str, default: float) -> float:
@@ -70,6 +70,9 @@ MAJOR_AGENTS = {"claude", "codex", "gemini", "opencode", "aider", "cursor-agent"
 AGENTS = MAJOR_AGENTS | _csv_set("AGENT_REAPER_EXTRA_AGENTS")
 # Framework builds of Python on macOS run as `.../Python.app/Contents/MacOS/Python`.
 INTERPRETER_RE = re.compile(r"node|bun|python[\d.]*", re.IGNORECASE)
+# Processes that live as long as the session: MCP servers and Codex's own helpers.
+MCP_RE = re.compile(r"mcp|modelcontextprotocol", re.IGNORECASE)
+HELPER_NAMES = {"node_repl", "codex-code-mode-host"}
 SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "login", "fish"}
 
 PROTECTED_CMD_FRAGMENTS = (
@@ -236,8 +239,10 @@ def tty_last_activity(tty: str) -> float | None:
     try:
         st = dev.stat()
         return max(st.st_atime, st.st_mtime)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise ProbeError(f"tty: {e}") from e
 
 
 def native_session_activity(pid: int, command: str, home: Path = HOME) -> float | None:
@@ -248,7 +253,12 @@ def native_session_activity(pid: int, command: str, home: Path = HOME) -> float 
         cwd = next(iter(lsof_names(pid, "-d", "cwd")), None)
         if cwd:
             proj = home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-            files = [str(p) for p in proj.glob("*.jsonl")]
+            try:
+                files = [str(proj / name) for name in os.listdir(proj) if name.endswith(".jsonl")]
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                raise ProbeError(f"session log: {e}") from e
     elif name == "codex":
         files = [f for f in lsof_names(pid) if "rollout-" in f or "/.codex/sessions/" in f]
     elif name == "gemini":
@@ -260,9 +270,7 @@ def native_session_activity(pid: int, command: str, home: Path = HOME) -> float 
         if not files:
             cwd = next(iter(lsof_names(pid, "-d", "cwd")), None)
             if cwd:
-                hist = Path(cwd) / ".aider.chat.history.md"
-                if hist.exists():
-                    files = [str(hist)]
+                files = [str(Path(cwd) / ".aider.chat.history.md")]
     elif name == "copilot":
         files = [f for f in lsof_names(pid) if "/.copilot/" in f]
     elif name == "cursor-agent":
@@ -272,8 +280,10 @@ def native_session_activity(pid: int, command: str, home: Path = HOME) -> float 
     for f in files:
         try:
             times.append(os.stat(f).st_mtime)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as e:
+            raise ProbeError(f"session log: {e}") from e
     return max(times) if times else None
 
 
@@ -336,28 +346,43 @@ def descendants(pid: int, procs: dict[int, tuple]) -> list[int]:
     return found
 
 
+def is_helper(command: str, started: float | None, session_start: float | None) -> bool:
+    """Return True for a process known to live as long as the session, rather than run a tool call."""
+    name = exe(command)
+    # Claude Code watches the repository with its own `git ... fsmonitor--daemon run`.
+    if name in HELPER_NAMES or (name == "git" and "fsmonitor--daemon" in command.split()):
+        return True
+    if started is None or session_start is None or started - session_start > HELPER_START_WINDOW:
+        return False
+    return bool(MCP_RE.search(" ".join(command.split()[:4])))  # Later words may be a prompt or a path.
+
+
 def children_last_activity(
     pid: int, procs: dict[int, tuple], now: float, cpu_state: dict[str, dict[str, float]]
 ) -> float | None:
     """Return the latest activity among the session's descendants, or `now` while one of them is a running tool.
 
-    Shells and helpers started with the session (local MCP servers) live as long as it does, so they
-    count only through their own CPU or TTY activity. Any other child is a tool call in progress.
+    Shells and known helpers live as long as the session, so they count only through their own CPU or
+    TTY activity. Any other child is a tool call in progress.
     """
     session_start = start_time(procs[pid][4])
     latest: float | None = None
     for child in descendants(pid, procs):
         _, tty, command, cpu_sec, lstart = procs[child]
-        started = start_time(lstart)
         is_shell = exe(command) in SHELLS and "shell-snapshots" not in command
-        is_helper = (
-            session_start is not None and started is not None and started - session_start <= HELPER_START_WINDOW
-        )
-        if not is_shell and not is_helper:
+        if not is_shell and not is_helper(command, start_time(lstart), session_start):
             return now
         last, _ = track_cpu_activity(child, cpu_sec, tty, now, cpu_state, lstart=lstart)
         latest = combined_last_activity(latest, last)
     return latest
+
+
+def tool_running(pid: int, info: tuple, now: float, cpu_state: dict[str, dict[str, float]]) -> bool:
+    """Check a fresh process list right before a stop; an unreadable one counts as a running tool."""
+    try:
+        return children_last_activity(pid, {**processes(), pid: info}, now, dict(cpu_state)) == now
+    except (ProbeError, OSError, subprocess.SubprocessError):
+        return True
 
 
 def age_hours(pid: int) -> float:
@@ -507,14 +532,14 @@ def main(argv: list[str] | None = None) -> None:
         chain = [procs[a][2] for a in ancestors(pid, procs) if a in procs]
         if is_protected_chain(chain) or any(is_agent(c) for c in chain):
             continue
-        children_ts = children_last_activity(pid, procs, now, cpu_state)
-        own_ts, first_seen = track_cpu_activity(pid, cpu_sec, tty, now, cpu_state, lstart=lstart)
-        if children_ts is not None:
-            # Remember tool activity, so a session does not look idle the moment its long tool call ends.
-            entry = cpu_state.get(cpu_state_key(pid, lstart))
-            if entry is not None:
-                entry["last_active"] = max(entry["last_active"], children_ts)
         try:
+            children_ts = children_last_activity(pid, procs, now, cpu_state)
+            own_ts, first_seen = track_cpu_activity(pid, cpu_sec, tty, now, cpu_state, lstart=lstart)
+            if children_ts is not None:
+                # Remember tool activity, so a session does not look idle the moment its long tool call ends.
+                entry = cpu_state.get(cpu_state_key(pid, lstart))
+                if entry is not None:
+                    entry["last_active"] = max(entry["last_active"], children_ts)
             native_ts = native_session_activity(pid, command)
         except ProbeError as e:
             log(f"kept pid {pid} {agent_name(command)}: {e}")
@@ -536,7 +561,7 @@ def main(argv: list[str] | None = None) -> None:
         label = f"pid {pid} {agent_name(command)} (idle {idle_h:.1f}h)"
         if DRY:
             log(f"would stop {label}")
-        elif children_last_activity(pid, {**processes(), pid: procs[pid]}, now, dict(cpu_state)) == now:
+        elif tool_running(pid, procs[pid], now, cpu_state):
             log(f"kept {label}: a tool just started")
             kept += 1
         elif stop(pid, expected_lstart=lstart):

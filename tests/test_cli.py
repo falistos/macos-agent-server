@@ -512,14 +512,14 @@ class TestRenderedArtifacts(unittest.TestCase):
             res = checks.check_tmux(cfg)
             self.assertTrue(res[0][1])
 
-    def _apply_pf(self, *, confirm, daemon_error=None, env=None):
+    def _apply_pf(self, *, confirm, daemon_error=None, env=None, claimed=False):
         cfg = config.load_config(None)
         cfg["pf"]["rescue_lan_ip"] = "192.168.1.50"
         commands: list[list[str]] = []
 
         def fake_run(args, *, sudo=False, dry_run=False, check=False):
             commands.append(list(args))
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 1 if claimed and "set -C" in args[-1] else 0, "", "")
 
         stdin = mock.MagicMock()
         stdin.isatty.return_value = True
@@ -542,7 +542,9 @@ class TestRenderedArtifacts(unittest.TestCase):
         commands, error = self._apply_pf(confirm=False)
         watchdog = next(i for i, c in enumerate(commands) if "nohup" in c[-1])
         self.assertIn("pfctl", commands[watchdog][-1])
-        self.assertEqual(commands[watchdog - 1][0], "touch")
+        claim = next(i for i, c in enumerate(commands) if "set -C" in c[-1])
+        self.assertLess(claim, watchdog)
+        self.assertIn(commands[claim][-1].split()[3], commands[watchdog][-1])  # The watchdog only obeys its own token.
         self.assertIn("Not confirmed", error)
         self.assertFalse(disarmed(commands))
 
@@ -554,6 +556,27 @@ class TestRenderedArtifacts(unittest.TestCase):
         commands, error = self._apply_pf(confirm=True, daemon_error=RuntimeError("bootstrap failed"))
         self.assertIn("bootstrap failed", error)
         self.assertIn("-F all", commands[-1][-1])
+
+    def test_pf_refuses_a_second_change_while_one_is_pending(self):
+        commands, error = self._apply_pf(confirm=True, claimed=True)
+        self.assertIn("Another PF change", error)
+        self.assertIn("set -C", commands[-1][-1])  # Nothing ran after the refused claim.
+
+    def test_uninstall_keeps_the_pf_rules_file_until_the_flush_succeeds(self):
+        def removes_anchor(flush_rc):
+            def fake_run(args, **_):
+                return subprocess.CompletedProcess(args, flush_rc if "pfctl" in args[0] else 0, "", "")
+
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(modules.Path, "home", return_value=Path(tmp)), mock.patch.object(
+                modules, "run_cmd", side_effect=fake_run
+            ) as run, mock.patch.object(modules, "_out", return_value=(1, "")), mock.patch.object(
+                modules.Path, "exists", return_value=True
+            ):
+                modules.uninstall_all(config.load_config(None), dry_run=False)
+            return any(c.args[0][:2] == ["rm", "-f"] and c.args[0][2].endswith(".lan") for c in run.call_args_list)
+
+        self.assertFalse(removes_anchor(1))
+        self.assertTrue(removes_anchor(0))
 
     def test_pf_refuses_to_cut_the_current_lan_session(self):
         commands, error = self._apply_pf(confirm=True, env={"SSH_CLIENT": "192.168.1.77 50000 22"})
@@ -573,6 +596,8 @@ class TestRenderedArtifacts(unittest.TestCase):
                 out.return_value = result
                 self.assertIs(system.tmux_sessions_active("/opt/homebrew/bin/tmux"), expected)
                 self.assertNotIn("TMUX", out.call_args.kwargs["env"])
+        with mock.patch.object(system.shutil, "which", return_value=None):
+            self.assertIsNone(system.tmux_sessions_active())
 
     def test_check_ssh_requires_every_directive(self):
         good = "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\npubkeyauthentication yes"
@@ -773,7 +798,7 @@ class TestBackup(unittest.TestCase):
         self.assertEqual(profiles, {"-b": {"sleep": "1"}, "-c": {"sleep": "0", "womp": "1"}, "-u": {"sleep": "5"}})
         commands = [c for c, _ in backup.restore_commands({
             "power": {"pmset": profiles, "restart_on_freeze": False, "software_update": {"AutomaticDownload": "1", "ConfigDataInstall": None}},
-            "spotlight": {"indexing": True},
+            "spotlight": ["/System/Volumes/Data"],
             "ui": [{"domain": "d", "key": "k", "type": "bool", "current_host": True, "value": "0"}],
             "git": {"core.fsmonitor": None},
         })]
@@ -783,11 +808,33 @@ class TestBackup(unittest.TestCase):
             ["/usr/sbin/systemsetup", "-setrestartfreeze", "off"],
             ["/usr/bin/defaults", "write", plist, "AutomaticDownload", "-bool", "true"],
             ["/usr/bin/defaults", "delete", plist, "ConfigDataInstall"],
-            ["/usr/bin/mdutil", "-a", "-i", "on"],
+            ["/usr/bin/mdutil", "-i", "on", "/System/Volumes/Data"],
             ["/usr/bin/defaults", "-currentHost", "write", "d", "k", "-bool", "false"],
             ["git", "config", "--global", "--unset", "core.fsmonitor"],
         ):
             self.assertIn(expected, commands)
+
+    def test_capture_records_only_what_apply_changes_and_refuses_unknown_states(self):
+        status = "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing enabled. \n/Volumes/Off:\n\tIndexing and searching disabled.\n/Volumes/Odd:\n\tError: unknown indexing state."
+        with mock.patch.object(backup, "cmd_out", return_value=(0, status)):
+            self.assertEqual(backup._capture_spotlight(), ["/", "/System/Volumes/Data"])
+        for failed in ((1, "timed out"), (0, "")):
+            with mock.patch.object(backup, "cmd_out", return_value=failed), self.assertRaises(RuntimeError):
+                backup._capture_spotlight()
+
+        with mock.patch.object(backup, "cmd_out", return_value=(1, "")):
+            self.assertEqual(set(backup._capture_git().values()), {None})
+        with mock.patch.object(backup, "cmd_out", return_value=(1, "timed out")), self.assertRaises(RuntimeError):
+            backup._capture_git()
+
+        pmset = (0, "Battery Power:\n sleep 1\nAC Power:\n sleep 0")
+        with mock.patch.object(backup, "cmd_out", return_value=pmset), mock.patch.object(
+            backup, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "Restart After Freeze: On", "")
+        ), mock.patch.object(backup, "_read_default", return_value=None), mock.patch.object(backup, "has_battery") as battery:
+            battery.return_value = True
+            self.assertEqual(backup._capture_power()["pmset"], {"-c": {"sleep": "0"}})
+            battery.return_value = False
+            self.assertEqual(set(backup._capture_power()["pmset"]), {"-b", "-c"})
 
     def test_failed_restore_keeps_the_backup_but_an_absent_key_is_fine(self):
         self.path.write_text(json.dumps({"modules": {"git": {"core.fsmonitor": None}}}), encoding="utf-8")
