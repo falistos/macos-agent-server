@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # The supported interpreter is the one Apple ships, not the runner's newer Python.
+      - run: mkdir -p "$RUNNER_TEMP/bin" && ln -s /usr/bin/python3 "$RUNNER_TEMP/bin/python3" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - run: python3 --version
+
+      - name: Syntax check Python and shell scripts
+        run: |
+          python3 -m py_compile macos-agent-server macos_agent_server/*.py scripts/*.py tests/*.py
+          for s in scripts/*.sh; do
+            sh -n "$s"
+          done
+
+      - name: Run unit, contract, and non-deletion tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Exercise CLI inspect, preview, explain, init-config, and dry-runs
+        run: |
+          ./macos-agent-server inspect --json > /dev/null
+          ./macos-agent-server inspect --json --redact > /dev/null
+          ./macos-agent-server list-modules --json > /dev/null
+          ./macos-agent-server explain > /dev/null
+          ./macos-agent-server preview --config config.example.json > /dev/null
+          cfg=$(mktemp /tmp/ci-config.XXXXXX.json)
+          ./macos-agent-server init-config --output "$cfg" --force
+          ./macos-agent-server apply --dry-run --include-maintenance --include-pf --include-ssh --include-tmux --config "$cfg"
+          ./macos-agent-server uninstall --dry-run --restore --config "$cfg"
+          rm -f "$cfg"
+
+      - name: Validate generated MDM profiles
+        run: |
+          out=$(mktemp -d)
+          ./macos-agent-server mdm-profiles --out-dir "$out" --config config.example.json
+          python3 - "$out/pppc.mobileconfig" "$out/server-quiet.mobileconfig" <<'EOF'
+          import pathlib, plistlib, sys
+          for p in sys.argv[1:]:
+              data = plistlib.loads(pathlib.Path(p).read_bytes())
+              assert data["PayloadType"] == "Configuration"
+              assert data["PayloadContent"], p
+          EOF
+          plutil -lint "$out/pppc.mobileconfig" "$out/server-quiet.mobileconfig"
+          rm -rf "$out"
