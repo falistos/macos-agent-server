@@ -186,7 +186,8 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
   - System scripts (`/usr/bin/osascript`, `/usr/bin/python3` — inspected live via `codesign -dr -`, yielding `com.apple.dt.xcode_select.tool-shim-public` on Apple CLT): AppleEvents + Accessibility (no blanket Full Disk Access unless `--grant-fda-to-apps` is explicitly passed).
   - Browsers (`Safari`, `Chrome`, `Chromium`, `Firefox`, `Arc`, `Brave`, `Edge`, `Opera`, `Vivaldi`, `Orion`, `Dia`, `Zen`): **only** `ScreenCapture` (`AllowStandardUserToSetSystemService`) — never Full Disk Access or Accessibility.
 - **`ScreenCapture` & `ListenEvent`** use `Authorization: AllowStandardUserToSetSystemService` (macOS rejects `Allowed: true` with `NSPOSIXErrorDomain Code=22`). A local user still toggles the switch once in System Settings.
-- **No `com.apple.applicationaccess` AI keys:** rejected on unsupervised Macs with `CPProfileManager 134030`.
+- **PPPC on macOS 27:** Apple deprecates its keys in favour of the declarative `app.settings` configuration, which only suggests defaults the user must accept. The profiles still apply; for Accessibility, macOS 27 shows a notification for each app.
+- **No Siri or Apple Intelligence restrictions:** a user-approved enrollment does make the Mac [supervised](https://support.apple.com/guide/deployment/about-device-supervision-dep1d89f0bff/web), so an MDM may set them. But Apple moved these keys to declarative management in macOS 26.4, and we have not measured any gain from them.
 - **Self-hosted NanoMDM:** see [`mdm/nanomdm-docker/README.md`](../mdm/nanomdm-docker/README.md) for the verified multi-arch image, `-storage filekv`, CA-before-startup order, LibreSSL PKCS#12 notes, and security warning.
 
 ---
@@ -214,5 +215,6 @@ We measure before adding a tweak. These were tested on macOS 27.3 with SIP on, o
 | --- | --- |
 | `launchctl disable` + kill for Photos analysis, Siri, Apple Intelligence, Tips, widgets | No lasting effect. With 29 agents disabled and killed, 19 of the 30 we track were running 46 seconds later, against 14 before. Every override is gone after a reboot, and `launchctl bootout` is refused by SIP. |
 | Turning off Siri, Apple Intelligence, suggestions, Tips, and personalised ads with `defaults write` | No effect on what runs. In two VMs, each rebooted with and without the settings, the same 16 of 24 agents were running a minute later, with similar CPU and memory. Turn the features off in System Settings if you do not use them. |
+| Blocking Apple's agents with the MDM `DeniedBinaries` list (macOS 27) | Not tested, on purpose. Independent write-ups report that [any such list, even an empty one, also blocks unsigned and ad hoc signed programs](https://northpole.security/blog/macos-27-app-settings), which covers most locally compiled code, and that it cannot reach most of the system anyway. |
 | Removing widgets and animated wallpaper to save CPU | Real but tiny: about 18 CPU seconds each over 3.8 days, and 40 MB of RAM for the Weather widget. Remove them by hand in System Settings if you like. |
 | Purging unified logs or Time Machine snapshots | macOS already limits both. Erasing them destroys diagnostic history or recovery points. |

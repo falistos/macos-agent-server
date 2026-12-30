@@ -1,6 +1,6 @@
 # Self-Hosted NanoMDM (Minimal Docker Image)
 
-A minimal multi-arch `FROM scratch` Docker image running [micromdm/nanomdm](https://github.com/micromdm/nanomdm) (`v0.9.0`, ~2–10 MB RAM) to enroll your Mac mini under **User-Approved MDM** — no Apple Business Manager or Supervision required.
+A minimal multi-arch `FROM scratch` Docker image running [micromdm/nanomdm](https://github.com/micromdm/nanomdm) (`v0.9.0`, ~2–10 MB RAM) to enroll your Mac mini under **User-Approved MDM** — no Apple Business Manager required.
 
 > **Security warning:** An enrolled MDM server has remote administrative control over the Mac (profile installation, commands, lock/wipe). Host NanoMDM strictly on a private network (e.g., Tailscale behind HTTPS with a strong API key), protect your CA private key and APNs push certificate, and never expose NanoMDM directly to the public internet without authentication.
 

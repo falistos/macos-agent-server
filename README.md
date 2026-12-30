@@ -164,7 +164,7 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 - **Built-in agents (Photos analysis, Siri, Apple Intelligence, widgets):** we found no way to keep them off by script with SIP on. On macOS 27.3, most were back within a minute and `launchctl disable` was cleared at boot, so this tool does not pretend to. See [what we tested](docs/RATIONALE.md#not-included).
 - **Screen Recording (`ScreenCapture`) & Input Monitoring (`ListenEvent`):** Apple only permits `Authorization: AllowStandardUserToSetSystemService` in MDM PPPC (`Allowed: true` fails with `NSPOSIXErrorDomain Code=22`). A local user toggles the permission once in System Settings.
 - **FileVault & automatic login:** with FileVault enabled, unattended power-loss reboots pause at the pre-boot unlock screen (macOS 26+ Apple Silicon supports password-based pre-boot SSH unlock). `inspect --readiness` audits both states and `bootstrap` offers explicit interactive TTY flags (`--disable-filevault`, `--auto-login`, `--disable-screen-lock`) without ever touching passwords in code.
-- **Unsupervised Macs** reject `com.apple.applicationaccess` AI restriction payloads (`CPProfileManager 134030`).
+- **MDM does not remove built-in agents either:** it can turn features such as Siri or iCloud Photos off, not uninstall their services. See [what we left out](docs/RATIONALE.md#not-included).
 
 </details>
 
@@ -172,7 +172,7 @@ Default `apply` runs **only the 5 non-destructive baseline modules**. Higher-imp
 
 ## Optional MDM (PPPC & Quiet Notifications)
 
-TCC privacy prompts and Notification Center banners require an enrolled MDM server (User-Approved MDM is enough — Apple Business Manager / Supervision is not required).
+TCC privacy prompts and Notification Center banners require an enrolled MDM server (a user-approved enrollment is enough, without Apple Business Manager).
 
 ```bash
 # Generates least-privilege PPPC (browsers get ScreenCapture standard-user only; container/VPN apps get no unnecessary TCC grants)
