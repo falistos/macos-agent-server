@@ -266,7 +266,7 @@ class TestAgentTidy(unittest.TestCase):
             (clone / "scratch.db").write_text("rows", encoding="utf-8")
             self.assertTrue(tidy.holds_work(clone))
 
-            for name in (".env.local", ".env.example"):
+            for name in (".env.local", ".envrc.local", ".env.example"):
                 (root / name).write_text("x", encoding="utf-8")
             ages = tidy.Ages(worktree=0, build=0, tmp=-60)
             real_realpath = os.path.realpath
@@ -274,7 +274,7 @@ class TestAgentTidy(unittest.TestCase):
                 tidy.os.path, "realpath", side_effect=lambda p: str(root) if str(p) == "/tmp" else real_realpath(p)
             ), mock.patch.object(tidy, "newest_ctime", return_value=0.0):
                 tidy.tidy_tmp([], ages)
-            self.assertEqual(sorted(p.name for p in root.iterdir()), [".env.local", "clone", "secrets"])
+            self.assertEqual(sorted(p.name for p in root.iterdir()), [".env.local", ".envrc.local", "clone", "secrets"])
 
     def test_lsof_failure_returns_none(self):
         with mock.patch.object(tidy, "run", return_value=(1, "")):

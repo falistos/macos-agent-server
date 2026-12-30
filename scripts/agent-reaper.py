@@ -72,6 +72,7 @@ AGENTS = MAJOR_AGENTS | _csv_set("AGENT_REAPER_EXTRA_AGENTS")
 INTERPRETER_RE = re.compile(r"node|bun|python[\d.]*", re.IGNORECASE)
 # Processes that live as long as the session: MCP servers and Codex's own helpers.
 MCP_RE = re.compile(r"mcp|modelcontextprotocol", re.IGNORECASE)
+PACKAGE_RUNNERS = {"npm", "npx", "pnpm", "bunx", "uv", "uvx"}
 HELPER_NAMES = {"node_repl", "codex-code-mode-host"}
 SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "login", "fish"}
 
@@ -346,6 +347,24 @@ def descendants(pid: int, procs: dict[int, tuple]) -> list[int]:
     return found
 
 
+def is_mcp_server(command: str) -> bool:
+    """Return True when the launched program itself is named after MCP; its other arguments prove nothing."""
+    words = command.split()
+    name = exe(command)
+    if MCP_RE.search(name):
+        return True
+    if name not in PACKAGE_RUNNERS and not INTERPRETER_RE.fullmatch(name):
+        return False
+    args = words[words.index("run") + 1 :] if name == "uv" and "run" in words else words[1:]
+    program = next((a for a in args if a not in ("exec", "dlx", "tool", "uvx", "-y", "--yes", "-m", "--")), "")
+    if program.startswith("-"):
+        return False  # The next word may be the value of this option.
+    # `npm exec @scope/package`, `node .../node_modules/@scope/package/index.js`, or a plain script path.
+    package = program.rpartition("node_modules/")[2]
+    is_package = program.startswith("@") or package != program
+    return bool(MCP_RE.search(package if is_package else os.path.basename(program)))
+
+
 def is_helper(command: str, started: float | None, session_start: float | None) -> bool:
     """Return True for a process known to live as long as the session, rather than run a tool call."""
     name = exe(command)
@@ -354,7 +373,7 @@ def is_helper(command: str, started: float | None, session_start: float | None) 
         return True
     if started is None or session_start is None or started - session_start > HELPER_START_WINDOW:
         return False
-    return bool(MCP_RE.search(" ".join(command.split()[:4])))  # Later words may be a prompt or a path.
+    return is_mcp_server(command)
 
 
 def children_last_activity(

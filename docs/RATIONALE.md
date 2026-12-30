@@ -138,7 +138,7 @@ This document records **every setting, daemon, LaunchAgent, firewall rule, safet
 
 - **Own processes only:** reads `ps -U <uid>`, never signals parent shells or `tmux`, and re-checks the process identity right before stopping it.
 - **Major CLIs supported:** `claude`, `codex`, `gemini`, `opencode`, `aider`, `cursor-agent`, `copilot` (+ `reaper.extra_agents`).
-- **Most recent activity wins:** takes the latest of session log, TTY, CPU, and tool activity. A running tool protects its session, and the idle clock restarts when the tool ends. Shells, MCP servers started with the session, and the CLI's own helpers (Claude Code's git watcher, Codex's `node_repl` and `codex-code-mode-host`) protect it only while they use CPU. Any other child process counts as a running tool. Sessions under a supervisor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, T3 Code) are skipped.
+- **Most recent activity wins:** takes the latest of session log, TTY, CPU, and tool activity. A running tool protects its session, and the idle clock restarts when the tool ends. Shells, MCP servers started with the session, and the CLI's own helpers (Claude Code's git watcher, Codex's `node_repl` and `codex-code-mode-host`) protect it only while they use CPU. An MCP server is recognised by the name of its program, such as `mail-mcp`. Any other child process counts as a running tool. Sessions under a supervisor (`vscode-server`, `cursor-server`, `conductor`, `superset`, `crystal`, `zed-remote-server`, T3 Code) are skipped.
 - **Unknown means keep:** when `ps` or `lsof` fails, or a terminal or session log cannot be read, the session is kept.
 - **Privacy-safe logs:** logs only PID, agent name, and idle hours (never full command lines).
 - **GUI cleanup is opt-in (empty lists by default):** `ephemeral_gui_apps` and `window_close_apps` default to `[]`. When explicitly configured, GUI cleanup runs only if:
@@ -213,5 +213,6 @@ We measure before adding a tweak. These were tested on macOS 27.3 with SIP on, o
 | Popular tweak | What happens |
 | --- | --- |
 | `launchctl disable` + kill for Photos analysis, Siri, Apple Intelligence, Tips, widgets | No lasting effect. With 29 agents disabled and killed, 19 of the 30 we track were running 46 seconds later, against 14 before. Every override is gone after a reboot, and `launchctl bootout` is refused by SIP. |
+| Turning off Siri, Apple Intelligence, suggestions, Tips, and personalised ads with `defaults write` | No effect on what runs. In two VMs, each rebooted with and without the settings, the same 16 of 24 agents were running a minute later, with similar CPU and memory. Turn the features off in System Settings if you do not use them. |
 | Removing widgets and animated wallpaper to save CPU | Real but tiny: about 18 CPU seconds each over 3.8 days, and 40 MB of RAM for the Weather widget. Remove them by hand in System Settings if you like. |
 | Purging unified logs or Time Machine snapshots | macOS already limits both. Erasing them destroys diagnostic history or recovery points. |

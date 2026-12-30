@@ -123,12 +123,12 @@ class TestAgentReaper(unittest.TestCase):
         start = "Sat Dec 26 10:00:00 2026"
         procs = {
             10: (1, "??", "claude", 1.0, start),
-            11: (10, "??", "node /x/some-mcp/index.js", 3.0, "Sat Dec 26 10:00:05 2026"),
+            11: (10, "??", "node /x/bin/some-mcp", 3.0, "Sat Dec 26 10:00:05 2026"),
         }
         state: dict = {}
         self.assertEqual(reaper.children_last_activity(10, procs, 1000.0, state), 1000.0)
         self.assertEqual(reaper.children_last_activity(10, procs, 90000.0, state), 1000.0)
-        procs[11] = (10, "??", "node /x/some-mcp/index.js", 9.0, "Sat Dec 26 10:00:05 2026")
+        procs[11] = (10, "??", "node /x/bin/some-mcp", 9.0, "Sat Dec 26 10:00:05 2026")
         self.assertEqual(reaper.children_last_activity(10, procs, 95000.0, state), 95000.0)
 
     def test_only_known_helpers_are_not_running_tools(self):
@@ -136,8 +136,19 @@ class TestAgentReaper(unittest.TestCase):
         for command, started, running_tool in (
             ("gh run watch 1234", early, True),
             ("node /x/agent.js run --task fix the mcp server", early, True),
+            ("kubectl wait deployment/mcp-api --for=condition=available", early, True),
+            ("python3 -m pytest tests/mcp", early, True),
+            ("node /x/mcp/scripts/wait.js", early, True),
+            ("uv run --directory /x/mcp pytest", early, True),
+            ("npm run test:mcp", early, True),
             ("npm exec @playwright/mcp@latest", early, False),
-            ("node /x/@modelcontextprotocol/server-git/index.js", early, False),
+            ("npx -y mcp-remote https://example.invalid", early, False),
+            ("uv --directory /x/tools run mail-mcp", early, False),
+            ("uv tool uvx mcp-server-git", early, False),
+            ("/x/.venv/bin/python /x/.venv/bin/mail-mcp", early, False),
+            ("python3 -m mcp_server_git", early, False),
+            ("/x/bin/github-mcp-server stdio", early, False),
+            ("node /x/node_modules/@modelcontextprotocol/server-git/index.js", early, False),
             ("/x/codex-code-mode-host", late, False),
             ("/x/git -c core.fsmonitor= fsmonitor--daemon run", late, False),
             ("/x/git clone https://example.invalid/repo.git", early, True),

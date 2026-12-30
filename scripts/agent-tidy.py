@@ -253,7 +253,7 @@ def contains_git_repo(path: Path | str) -> bool:
 
 def _is_sensitive_env(name: str) -> bool:
     return name in (".env", ".envrc") or (
-        name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template")
+        name.startswith((".env.", ".envrc.")) and not name.endswith((".example", ".sample", ".template"))
     )
 
 
